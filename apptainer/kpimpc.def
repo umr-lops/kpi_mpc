@@ -9,6 +9,7 @@
 #   kpinrcs  KPI-1b (NRCS WV vs CMOD5n), one unit / WV / end date per call
 #   kpihs    KPI-1d (Hs WV vs WW3),      one unit / WV / end date per call
 #   kpipush  push of the KPI input files to the ECE (sftp + ssh key)
+#   kpiplot  KPI-1d monitoring figure (PNG) + web page (index.html)
 # Data paths: export KPIMPC_DATA_ROOT=/legacy/project/cersat/public (new HPC)
 # (APPTAINERENV_KPIMPC_DATA_ROOT=... or `apptainer exec --env`), see kpimpc/config.py.
 
@@ -41,16 +42,17 @@ From: python:3.12-slim
     rm -rf /var/lib/apt/lists/*
     rm -rf /opt/src/kpi_mpc/kpimpc/tests
     SETUPTOOLS_SCM_PRETEND_VERSION={{ KPIMPC_VERSION }} \
-        python -m pip install --no-cache-dir /opt/src/kpi_mpc
+        python -m pip install --no-cache-dir "/opt/src/kpi_mpc[plot]"
     rm -rf /opt/src
     python -c "import kpimpc; print(kpimpc.__version__)"
 
 %test
     set -e
-    python -c "import kpimpc, h5py, dask, netCDF4, scipy; print(kpimpc.__version__)"
+    python -c "import kpimpc, h5py, dask, netCDF4, scipy, matplotlib; print(kpimpc.__version__)"
     kpinrcs -h > /dev/null
     kpihs -h > /dev/null
     kpipush -h > /dev/null
+    kpiplot -h > /dev/null
     sftp 2>&1 | grep -q usage
     ncat --version
 

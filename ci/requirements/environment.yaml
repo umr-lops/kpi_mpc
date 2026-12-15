@@ -21,3 +21,4 @@ dependencies:
   - netcdf4
   - h5netcdf
   - dask
+  - matplotlib

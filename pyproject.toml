@@ -31,6 +31,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 docs = ["sphinx", "furo", "sphinx-argparse"]
+plot = ["matplotlib"]
 [project.urls]
 # homepage = ""
 documentation = "https://kpi-mpc.readthedocs.io"
@@ -83,3 +84,4 @@ ban-relative-imports = "all"
 kpihs = "kpimpc.kpi_WV_hs.compute_kpi_1d_v8:entrypoint"
 kpinrcs = "kpimpc.kpi_WV_nrcs.compute_kpi_1b:entrypoint"
 kpipush = "kpimpc.ece_push:entrypoint"
+kpiplot = "kpimpc.kpiplot:entrypoint"

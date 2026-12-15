@@ -23,3 +23,10 @@ Push to the ECE
 .. automodule:: kpimpc.ece_push
    :members: list_input_files, ece_filename, sftp_command, sftp_batch,
       push_files, check_connection, entrypoint
+
+KPI-1d monitoring figure
+------------------------
+
+.. automodule:: kpimpc.kpiplot
+   :members: read_kpi_outputs, make_figure, make_web_page, get_parser,
+      entrypoint
