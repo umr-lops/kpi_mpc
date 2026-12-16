@@ -572,7 +572,7 @@ document.querySelectorAll('.tabbtn').forEach(function (b) {
         plotlyjs=get_plotlyjs(),
         plotscripts="\n".join([tab_js]) + "\n" + "\n".join(scripts),
     )
-    with open(output_html, "w") as fid:
+    with open(output_html, "w", encoding="utf-8") as fid:
         fid.write(page)
 
 

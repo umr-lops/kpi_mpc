@@ -112,7 +112,7 @@ def test_make_web_page(tmp_path):
     series, n_corrupt = read_kpi_outputs(d)
     html_ff = str(tmp_path / "index.html")
     make_web_page(series, d, n_corrupt, html_ff, "other.png")
-    content = open(html_ff).read()
+    content = open(html_ff, encoding="utf-8").read()
     assert '<img class="plot" src="other.png"' in content
     assert "S1A_wv1" in content
     assert "2021-05-31" in content
@@ -138,7 +138,7 @@ def test_make_web_page_with_trend(tmp_path):
         4,
         180,
     )
-    content = open(html_ff).read()
+    content = open(html_ff, encoding="utf-8").read()
     assert "degree-4 polynomial" in content
     assert "180-day backward window" in content
 
