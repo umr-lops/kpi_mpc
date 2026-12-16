@@ -75,7 +75,14 @@ PANELS: tuple[
 ] = (
     ("kpi", "kpi", "KPI", "KPI %", None, 95.0),
     ("kpi_zoom", "kpi", "KPI zoom", "KPI %", (90.0, 100.0), 95.0),
-    ("env", "env", "envelop", "envelop (95 % percentile of |bias|) [m]", None, None),
+    (
+        "env",
+        "env",
+        "envelop",
+        "envelop (95 % percentile of |bias|) [m]",
+        None,
+        None,
+    ),
     ("nb", "nb", "vect_nb", "nb WV used for the KPI", None, None),
     ("bias", "bias", "bias KPI", "bias [m]", None, None),
 )
@@ -506,9 +513,7 @@ def make_web_page(
     from plotly.offline import get_plotlyjs
 
     n_files = sum(len(s["sta"]) for s in series.values())
-    trend_desc = (
-        f"degree-{trend_degree} polynomial, {trend_window_days}-day backward window"
-    )
+    trend_desc = f"degree-{trend_degree} polynomial, {trend_window_days}-day backward window"
     # one tab per panel (the two KPI panels share the data key "kpi" but
     # have distinct limits, so each panel gets its own unique id)
     tabbuttons = []

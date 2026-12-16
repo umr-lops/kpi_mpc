@@ -174,7 +174,9 @@ def test_rolling_trend_skips_short_windows():
 def test_rolling_trend_degenerate_cases():
     sta = [datetime.datetime(2024, 1, 1), datetime.datetime(2024, 2, 1)]
     # a single finite value: no trend at all
-    td, tv = rolling_trend(sta, [90.0, float("nan")], degree=5, window_days=365)
+    td, tv = rolling_trend(
+        sta, [90.0, float("nan")], degree=5, window_days=365
+    )
     assert td == []
     assert tv == []
     # one value: no trend

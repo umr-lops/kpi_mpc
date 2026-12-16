@@ -28,5 +28,5 @@ KPI-1d monitoring figure
 ------------------------
 
 .. automodule:: kpimpc.kpiplot
-   :members: read_kpi_outputs, make_figure, make_web_page, get_parser,
-      entrypoint
+   :members: read_kpi_outputs, rolling_trend, make_figure, make_web_page,
+      get_parser, entrypoint
