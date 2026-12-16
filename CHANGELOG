@@ -2,6 +2,14 @@
   - add filter on NRCS, WW3 Hs and ECMWF wind speed for kpi-1d
 # 16 dec 2022
   - add bash scripts to push data to ECE for KPI computation
+# 16 dec 2026
+  - kpiplot (kpimpc/kpiplot.py): the web page now shows one interactive
+    Plotly figure per panel (self-contained, zoom + hover of every point
+    at the native daily resolution) in tabs, next to the kept static PNG;
+    a bold rolling least-squares polynomial trend per series
+    (--trend-degree, --trend-window-days) is overlaid on every figure;
+    plotly added to the "plot" extra, the CI environment and the
+    Apptainer image
 # 15 dec 2026
   - kpiplot (kpimpc/kpiplot.py): KPI-1d monitoring figure (PNG) and web page
     (index.html) from the kpi_output files written by kpihs (port of the
