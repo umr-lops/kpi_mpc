@@ -14,7 +14,10 @@ The command writes into the web directory:
   * the static figure,
   * one **interactive** figure per panel (Plotly, self-contained: zoom,
     pan, and hover of every point at the native — daily — resolution),
-    displayed in tabs,
+    displayed in tabs.  By default only the two latest satellites
+    (S1C/S1D, see :data:`DEFAULT_VISIBLE_SERIES` and
+    ``--default-series``) are shown; toggling the other series in the
+    legend widens the x-axis to the visible series,
   * a table of the latest values per series.
 
 Each figure (static and interactive) overlays a bold **rolling
@@ -39,7 +42,6 @@ import glob
 import html
 import json
 import logging
-import math
 import os
 import re
 from string import Template
@@ -66,6 +68,19 @@ DEFAULT_WEB_DIR = os.path.join(
 TREND_DEGREE = 5
 #: Default length (days) of the backward sliding window of the trend.
 TREND_WINDOW_DAYS = 365
+#: Series shown by default in the interactive figures (the two latest
+#: satellites).  The other series stay listed in the legend: a legend
+#: click shows them back and the x-axis then spans the visible series.
+DEFAULT_VISIBLE_SERIES: tuple[str, ...] = (
+    "S1C_wv1",
+    "S1C_wv2",
+    "S1D_wv1",
+    "S1D_wv2",
+)
+#: Padding (fraction of the x range, minimum 1 day) around the extent
+#: of the visible series, shared by the initial range and the legend
+#: click handler (client side).
+X_RANGE_PAD = 0.02
 
 #: Figure panels: (panel id, data key, title, ylabel, ylim or None,
 #: hline or None).  The id indexes the panel (unique); the key indexes
@@ -174,7 +189,8 @@ trend ($trend_desc) per series.
 <p class="hint">One figure per panel: drag to zoom, double-click to reset,
 scroll to zoom, hover a point for its values (native daily resolution).
 The bold line is the rolling least-squares polynomial trend
-($trend_desc); clicking a series in the legend toggles it.</p>
+($trend_desc); clicking a series in the legend toggles it.
+$default_note</p>
 <div class="tabs">$tabbuttons</div>
 $tabpanels
 </div>
@@ -289,9 +305,14 @@ def rolling_trend(
     (reduced to ``min(degree, n - 1)`` when the window holds too few
     points) is fitted by least squares to the finite values of the
     previous *window_days* days (backward window, inclusive), and the
-    fit is evaluated on a short segment ending at ``t`` so that the
-    trend is continuous across irregular point spacing.  Dates with
-    fewer than 2 finite values in the window are skipped.
+    fit is evaluated on the whole-day grid of the half-open interval
+    since the previous point, ``(t_prev, t]`` (or
+    ``[t - window_days, t]`` for the first point).  Each calendar day
+    therefore carries a **single** trend value, from the most recent
+    fit: the pieces cannot overlap, so the curve stays smooth even
+    when the point spacing is irregular (e.g. a mix of 15-day and
+    daily points).  Dates with fewer than 2 finite values in the
+    window are skipped.
 
     Returns ``(trend_dates, trend_values)`` (empty when the series has
     fewer than 2 finite values).
@@ -301,13 +322,10 @@ def rolling_trend(
     ok = np.isfinite(y)
     if ok.sum() < 2:
         return [], []
-    gaps = np.diff(x)
-    step = float(min(max(gaps), 30.0)) if gaps.size else 30.0
-    nseg = max(2, int(math.ceil(step / 2.0)) + 1)
-    grid = np.linspace(-step, 0.0, nseg)
+    anchors = np.where(ok)[0]
     xs_all: list[float] = []
     ys_all: list[float] = []
-    for i in np.where(ok)[0]:
+    for a, i in enumerate(anchors):
         sel = ok & (x >= x[i] - window_days) & (x <= x[i])
         xi, yi = x[sel], y[sel]
         if len(xi) < 2:
@@ -315,15 +333,23 @@ def rolling_trend(
         deg = min(degree, len(xi) - 1)
         # fit in days relative to t (keeps the conditioning)
         coef = np.polyfit(xi - x[i], yi, deg)
-        seg = np.polyval(coef, grid)
-        xs_all.extend(grid + x[i])
+        # half-open interval since the previous point (whole days), so
+        # that consecutive fits never share more than the boundary
+        if a == 0:
+            start = int(x[i])
+        else:
+            start = int(max(x[anchors[a - 1]] + 1, x[i] - window_days))
+        # whole-day offsets from t down to (and including) start
+        offsets = -np.arange(int(x[i]) - start + 1)
+        seg = np.polyval(coef, offsets)
+        xs_all.extend((x[i] + offsets).tolist())
         ys_all.extend(seg.tolist())
     if not xs_all:
         return [], []
     order = np.argsort(xs_all, kind="stable")
     xs = [xs_all[i] for i in order]
     ys = [ys_all[i] for i in order]
-    return [datetime.datetime.fromordinal(int(round(v))) for v in xs], ys
+    return [datetime.datetime.fromordinal(int(v)) for v in xs], ys
 
 
 def _series_color(name: str, index: int) -> str:
@@ -405,14 +431,52 @@ def _js_date(d: datetime.datetime) -> str:
     return d.strftime("%Y-%m-%d")
 
 
+def _hidden_series(
+    series: dict[str, dict[str, list[Any]]],
+    default_series: tuple[str, ...],
+) -> set[str]:
+    """Series left hidden in the interactive figures at first display.
+
+    The series listed in *default_series* are the visible ones; the
+    others are hidden (but stay clickable in the legend).  When none of
+    *default_series* is present, nothing is hidden.
+    """
+    wanted = {n for n in default_series if n in series}
+    if not wanted:
+        return set()
+    return set(series) - wanted
+
+
 def _panel_figures(
     series: dict[str, dict[str, list[Any]]],
     trend: dict[str, dict[str, tuple[list, list]]] | None = None,
+    default_series: tuple[str, ...] = DEFAULT_VISIBLE_SERIES,
 ) -> dict[str, dict[str, Any]]:
-    """Plotly data / layout of each panel (one entry per panel key)."""
+    """Plotly data / layout of each panel (one entry per panel key).
+
+    The series not listed in *default_series* are created with
+    ``visible: false`` (hidden at first display, still toggleable from
+    the legend) and the initial x-axis range spans the visible series
+    only (the client-side ``plotly_legendclick`` handler keeps the
+    range in sync with the visible series on every toggle).
+    """
     names = sorted(series)
+    hidden = _hidden_series(series, default_series)
     all_sta = [d for s in series.values() for d in s["sta"]]
-    x0, x1 = _js_date(min(all_sta)), _js_date(max(all_sta))
+    # the hline shape spans the full data range (it is clipped by the
+    # viewport when the axis is narrower)
+    shape_x0, shape_x1 = _js_date(min(all_sta)), _js_date(max(all_sta))
+    vis_sta = [
+        d for n, s in series.items() for d in s["sta"] if n not in hidden
+    ]
+    if vis_sta:
+        x0, x1 = min(vis_sta), max(vis_sta)
+        pad = datetime.timedelta(
+            days=max(1.0, X_RANGE_PAD * (x1 - x0).total_seconds() / 86400.0)
+        )
+        x0d, x1d = _js_date(x0 - pad), _js_date(x1 + pad)
+    else:
+        x0d, x1d = shape_x0, shape_x1
     out: dict[str, dict[str, Any]] = {}
     for pid, key, title, ylabel, ylim, hline in PANELS:
         traces = []
@@ -439,6 +503,7 @@ def _panel_figures(
                     "name": name,
                     "legendgroup": name,
                     "showlegend": True,
+                    "visible": name not in hidden,
                     "marker": {"size": 5, "color": c, "opacity": 0.75},
                     "customdata": custom,
                     "hovertemplate": (
@@ -462,6 +527,7 @@ def _panel_figures(
                         "name": name,
                         "legendgroup": name,
                         "showlegend": False,
+                        "visible": name not in hidden,
                         "line": {"width": 3.5, "color": c},
                         "hoverinfo": "skip",
                     }
@@ -477,7 +543,7 @@ def _panel_figures(
             "xaxis": {
                 "title": "start date of the 30-day period",
                 "gridcolor": "#2e3248",
-                "range": [x0, x1],
+                "range": [x0d, x1d],
             },
             "yaxis": {"title": ylabel, "gridcolor": "#2e3248"},
             "legend": {"orientation": "h", "yanchor": "bottom", "y": 1.01},
@@ -488,8 +554,8 @@ def _panel_figures(
             layout["shapes"] = [
                 {
                     "type": "line",
-                    "x0": x0,
-                    "x1": x1,
+                    "x0": shape_x0,
+                    "x1": shape_x1,
                     "y0": hline,
                     "y1": hline,
                     "line": {"color": "magenta", "width": 1},
@@ -508,12 +574,33 @@ def make_web_page(
     trend: dict[str, dict[str, tuple[list, list]]] | None = None,
     trend_degree: int = TREND_DEGREE,
     trend_window_days: int = TREND_WINDOW_DAYS,
+    default_series: tuple[str, ...] = DEFAULT_VISIBLE_SERIES,
 ) -> None:
-    """Write the ``index.html`` page (static figure + interactive tabs)."""
+    """Write the ``index.html`` page (static figure + interactive tabs).
+
+    The interactive figures show by default only the series listed in
+    *default_series* (see :data:`DEFAULT_VISIBLE_SERIES`); the others
+    are hidden but stay clickable in the legend, and the x-axis range
+    always spans the currently visible series (a ``plotly_legendclick``
+    handler re-fits the range on every toggle).
+    """
     from plotly.offline import get_plotlyjs
 
     n_files = sum(len(s["sta"]) for s in series.values())
     trend_desc = f"degree-{trend_degree} polynomial, {trend_window_days}-day backward window"
+    hidden = sorted(_hidden_series(series, default_series))
+    shown = sorted(set(series) - set(hidden))
+    if hidden:
+        default_note = (
+            "By default only "
+            + ", ".join(html.escape(n) for n in shown)
+            + " are shown; click the legend entries ("
+            + ", ".join(html.escape(n) for n in hidden)
+            + ") to toggle the other series — the x-axis always spans "
+            "the visible series."
+        )
+    else:
+        default_note = ""
     # one tab per panel (the two KPI panels share the data key "kpi" but
     # have distinct limits, so each panel gets its own unique id)
     tabbuttons = []
@@ -528,7 +615,7 @@ def make_web_page(
             f'<div class="tabpanel{active}" id="{pid}">'
             f'<div class="plotdiv" id="plot-{pid}"></div></div>'
         )
-        fig = _panel_figures(series, trend)[pid]
+        fig = _panel_figures(series, trend, default_series)[pid]
         scripts.append(
             'Plotly.newPlot("plot-{pid}", {data}, {layout}, '
             "{{scrollZoom: true, displaylogo: false}});".format(
@@ -537,7 +624,8 @@ def make_web_page(
                 layout=json.dumps(fig["layout"]),
             )
         )
-    tab_js = """
+    tab_js = (
+        """
 function showTab(pid) {
     document.querySelectorAll('.tabpanel').forEach(function (p) {
         p.classList.remove('active');
@@ -558,7 +646,35 @@ function showTab(pid) {
 document.querySelectorAll('.tabbtn').forEach(function (b) {
     b.addEventListener('click', function () { showTab(b.dataset.tab); });
 });
+// on every legend toggle, the x-axis spans the visible series
+// (widens when S1A/S1B are shown, narrows when they are hidden)
+function updateXRange(pid) {
+    var gd = document.getElementById('plot-' + pid);
+    if (!gd || !gd.data || !window.Plotly) { return; }
+    var lo = Infinity, hi = -Infinity;
+    gd.data.forEach(function (tr) {
+        if (tr.visible === false || !tr.x) { return; }
+        tr.x.forEach(function (x) {
+            var t = Date.parse(x);
+            if (t < lo) { lo = t; }
+            if (t > hi) { hi = t; }
+        });
+    });
+    if (lo === Infinity || hi === -Infinity) { return; }
+    var day = 86400000;
+    var pad = Math.max(day, """
+        + str(X_RANGE_PAD)
+        + """ * (hi - lo));
+    var fmt = function (t) { return new Date(t).toISOString().slice(0, 10); };
+    Plotly.relayout(gd, {'xaxis.range': [fmt(lo - pad), fmt(hi + pad)]});
+}
+document.querySelectorAll('.plotdiv').forEach(function (div) {
+    div.on('plotly_legendclick', function () {
+        updateXRange(div.id.slice('plot-'.length));
+    });
+});
 """
+    )
     page = _HTML_TEMPLATE.substitute(
         now=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         figure=html.escape(figure_name),
@@ -567,6 +683,7 @@ document.querySelectorAll('.tabbtn').forEach(function (b) {
         n_files=n_files,
         n_corrupt=n_corrupt,
         trend_desc=html.escape(trend_desc),
+        default_note=default_note,
         tabbuttons="\n".join(tabbuttons),
         tabpanels="\n".join(tabpanels),
         plotlyjs=get_plotlyjs(),
@@ -617,6 +734,13 @@ def get_parser() -> argparse.ArgumentParser:
         help="length in days of the backward sliding window of the trend "
         "[default: %(default)s]",
     )
+    parser.add_argument(
+        "--default-series",
+        default=",".join(DEFAULT_VISIBLE_SERIES),
+        help="comma-separated series shown by default in the interactive "
+        "figures; the others are hidden but stay clickable in the legend "
+        "and the x-axis spans the visible series [default: %(default)s]",
+    )
     parser.add_argument("--verbose", action="store_true", default=False)
     return parser
 
@@ -653,6 +777,9 @@ def entrypoint() -> None:
         }
         for key in TREND_KEYS
     }
+    default_series = tuple(
+        n.strip() for n in args.default_series.split(",") if n.strip()
+    )
     os.makedirs(args.web_dir, exist_ok=True)
     output_png = os.path.join(args.web_dir, args.figure_name)
     make_figure(series, output_png, trend)
@@ -667,6 +794,7 @@ def entrypoint() -> None:
         trend,
         args.trend_degree,
         args.trend_window_days,
+        default_series,
     )
     logging.info("web page: %s", output_html)
 
