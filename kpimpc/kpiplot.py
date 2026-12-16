@@ -6,15 +6,29 @@ Port of the notebook ``display_KPI1b_1d_wrt_time.ipynb`` of the
 displays the KPI and its associated PIs (envelop, number of colocations,
 bias) as a function of the start date of the analysed 30-day period.
 
-The command writes a PNG figure and an ``index.html`` page into the web
-directory, so that the figure is browsable on the public page::
+The command writes into the web directory:
+
+- ``kpi1d_hs_wv_wrt_time.png`` — the static 5-panel figure (matplotlib);
+- ``index.html`` — the public page, with:
+
+  * the static figure,
+  * one **interactive** figure per panel (Plotly, self-contained: zoom,
+    pan, and hover of every point at the native — daily — resolution),
+    displayed in tabs,
+  * a table of the latest values per series.
+
+Each figure (static and interactive) overlays a bold **rolling
+least-squares polynomial trend** per series (see :func:`rolling_trend`
+and the ``--trend-*`` options).
+
+::
 
     export KPIMPC_DATA_ROOT=/legacy/project/cersat/public
     kpiplot --input-dir <kpi_1d>/v8percentile95 --web-dir <http>/kpi
 
-``matplotlib`` is an optional dependency (extra ``plot``): it is imported
-only when the figure is drawn, so the KPI computation commands do not
-require it.
+``matplotlib`` and ``plotly`` are optional dependencies (extra ``plot``):
+they are imported only when the figure / web page is drawn, so the KPI
+computation commands do not require them.
 """
 
 from __future__ import annotations
@@ -23,7 +37,9 @@ import argparse
 import datetime
 import glob
 import html
+import json
 import logging
+import math
 import os
 import re
 from string import Template
@@ -35,7 +51,7 @@ _TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}$")
 
 from kpimpc.config import DATA_ROOT, OUTPUTDIR_KPI_1D
 
-#: Name of the figure written in the web directory.
+#: Name of the static figure written in the web directory.
 FIGURE_NAME = "kpi1d_hs_wv_wrt_time.png"
 #: Name of the web page written in the web directory.
 WEB_PAGE_NAME = "index.html"
@@ -46,14 +62,49 @@ DEFAULT_WEB_DIR = os.path.join(
     DATA_ROOT, "cache", "public", "http", "mpc-sentinel1", "kpi"
 )
 
-#: Figure panels: (data key, title, ylabel, ylim or None).
-PANELS: tuple[tuple[str, str, str, tuple[float, float] | None], ...] = (
-    ("kpi", "KPI", "KPI %", None),
-    ("kpi", "KPI zoom", "KPI %", (90.0, 100.0)),
-    ("env", "envelop", "envelop (95 % percentile of |bias|) [m]", None),
-    ("nb", "vect_nb", "nb WV used for the KPI", None),
-    ("bias", "bias KPI", "bias [m]", None),
+#: Default degree of the rolling least-squares polynomial trend.
+TREND_DEGREE = 5
+#: Default length (days) of the backward sliding window of the trend.
+TREND_WINDOW_DAYS = 365
+
+#: Figure panels: (panel id, data key, title, ylabel, ylim or None,
+#: hline or None).  The id indexes the panel (unique); the key indexes
+#: the data (the two KPI panels share the key "kpi").
+PANELS: tuple[
+    tuple[str, str, str, str, tuple[float, float] | None, float | None], ...
+] = (
+    ("kpi", "kpi", "KPI", "KPI %", None, 95.0),
+    ("kpi_zoom", "kpi", "KPI zoom", "KPI %", (90.0, 100.0), 95.0),
+    ("env", "env", "envelop", "envelop (95 % percentile of |bias|) [m]", None, None),
+    ("nb", "nb", "vect_nb", "nb WV used for the KPI", None, None),
+    ("bias", "bias", "bias KPI", "bias [m]", None, None),
 )
+#: Panels (data keys) that get the bold rolling trend curve.  The count
+#: ("nb") is left without trend.
+TREND_KEYS: tuple[str, ...] = ("kpi", "env", "bias")
+
+#: Per-series colors, shared by the static and the interactive figures
+#: (order: alphabetical series names, matplotlib tab10).
+SERIES_COLORS: dict[str, str] = {
+    "S1A_wv1": "#1f77b4",
+    "S1A_wv2": "#ff7f0e",
+    "S1B_wv1": "#2ca02c",
+    "S1B_wv2": "#d62728",
+    "S1C_wv1": "#9467bd",
+    "S1C_wv2": "#8c564b",
+    "S1D_wv1": "#e377c2",
+    "S1D_wv2": "#7f7f7f",
+}
+_FALLBACK_COLORS = [
+    "#17becf",
+    "#bcbd22",
+    "#9edae5",
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+]
 
 _HTML_TEMPLATE = Template(
     """<!DOCTYPE html>
@@ -81,6 +132,17 @@ table { width:100%; border-collapse:collapse; font-size:0.88em; }
 th, td { padding:6px 10px; border-bottom:1px solid var(--border); text-align:right; }
 th:first-child, td:first-child { text-align:left; }
 th { color:var(--muted); font-weight:600; }
+.tabs { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+.tabbtn { background:var(--bg); color:var(--muted); border:1px solid var(--border);
+          border-radius:6px; padding:6px 14px; cursor:pointer; font-size:0.9em; }
+.tabbtn:hover { color:var(--text); }
+.tabbtn.active { background:var(--accent); border-color:var(--accent);
+                 color:#0f1117; font-weight:600; }
+.tabpanel { display:none; }
+.tabpanel.active { display:block; }
+.plotdiv { width:100%; height:520px; }
+.hint { color:var(--muted); font-size:0.85em; margin:0 0 10px; }
+a { color:var(--accent); }
 footer { color:var(--muted); font-size:0.8em; margin-top:28px; }
 code { color:var(--accent); }
 </style>
@@ -93,8 +155,21 @@ code { color:var(--accent); }
 KPI-1d and associated PIs (envelop, number of colocations, bias) as a function of
 the start date of the analysed 30-day period. Updated $now.</p>
 </header>
+<h2>Static figure</h2>
 <div class="card">
-<img class="plot" src="$figure" alt="KPI-1d monitoring figure">
+<img class="plot" src="$figure" alt="KPI-1d monitoring figure (static)">
+<p class="hint">5-panel figure with the bold rolling least-squares polynomial
+trend ($trend_desc) per series.
+<a href="$figure">Open the PNG</a>.</p>
+</div>
+<h2>Interactive figures</h2>
+<div class="card">
+<p class="hint">One figure per panel: drag to zoom, double-click to reset,
+scroll to zoom, hover a point for its values (native daily resolution).
+The bold line is the rolling least-squares polynomial trend
+($trend_desc); clicking a series in the legend toggles it.</p>
+<div class="tabs">$tabbuttons</div>
+$tabpanels
 </div>
 <h2>Latest values</h2>
 <div class="card">
@@ -107,8 +182,16 @@ $table
 <footer>
 Source: <code>$input_dir</code> ($n_files files, $n_corrupt corrupt) —
 generated by <code>kpiplot</code> (umr-lops/kpi_mpc).
+The values and figures produced here are a replica of the MPC production
+chain (steps b) and c), run officially at the ECE / CLS server).
 </footer>
 </div>
+<script>
+$plotlyjs
+</script>
+<script>
+$plotscripts
+</script>
 </body>
 </html>
 """
@@ -187,10 +270,70 @@ def read_kpi_outputs(
     return series, n_corrupt
 
 
+def rolling_trend(
+    sta: list[datetime.datetime],
+    values: list[float],
+    degree: int = TREND_DEGREE,
+    window_days: int = TREND_WINDOW_DAYS,
+) -> tuple[list[datetime.datetime], list[float]]:
+    """Bold rolling least-squares polynomial trend of *values* vs *sta*.
+
+    For every date ``t`` of *sta*, a polynomial of at most *degree*
+    (reduced to ``min(degree, n - 1)`` when the window holds too few
+    points) is fitted by least squares to the finite values of the
+    previous *window_days* days (backward window, inclusive), and the
+    fit is evaluated on a short segment ending at ``t`` so that the
+    trend is continuous across irregular point spacing.  Dates with
+    fewer than 2 finite values in the window are skipped.
+
+    Returns ``(trend_dates, trend_values)`` (empty when the series has
+    fewer than 2 finite values).
+    """
+    x = np.array([d.toordinal() for d in sta], dtype=float)
+    y = np.asarray(values, dtype=float)
+    ok = np.isfinite(y)
+    if ok.sum() < 2:
+        return [], []
+    gaps = np.diff(x)
+    step = float(min(max(gaps), 30.0)) if gaps.size else 30.0
+    nseg = max(2, int(math.ceil(step / 2.0)) + 1)
+    grid = np.linspace(-step, 0.0, nseg)
+    xs_all: list[float] = []
+    ys_all: list[float] = []
+    for i in np.where(ok)[0]:
+        sel = ok & (x >= x[i] - window_days) & (x <= x[i])
+        xi, yi = x[sel], y[sel]
+        if len(xi) < 2:
+            continue
+        deg = min(degree, len(xi) - 1)
+        # fit in days relative to t (keeps the conditioning)
+        coef = np.polyfit(xi - x[i], yi, deg)
+        seg = np.polyval(coef, grid)
+        xs_all.extend(grid + x[i])
+        ys_all.extend(seg.tolist())
+    if not xs_all:
+        return [], []
+    order = np.argsort(xs_all, kind="stable")
+    xs = [xs_all[i] for i in order]
+    ys = [ys_all[i] for i in order]
+    return [datetime.datetime.fromordinal(int(round(v))) for v in xs], ys
+
+
+def _series_color(name: str, index: int) -> str:
+    """Color of *name* (fixed palette, deterministic fallback)."""
+    return SERIES_COLORS.get(name, _FALLBACK_COLORS[index % 8])
+
+
 def make_figure(
-    series: dict[str, dict[str, list[Any]]], output_png: str
+    series: dict[str, dict[str, list[Any]]],
+    output_png: str,
+    trend: dict[str, dict[str, tuple[list, list]]] | None = None,
 ) -> None:
-    """Write the 5-panel monitoring figure of *series* to *output_png*."""
+    """Write the 5-panel static figure of *series* to *output_png*.
+
+    *trend* maps a data key ("kpi", "env", "bias") to per-series
+    ``(dates, values)`` trend curves drawn as bold lines.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -200,10 +343,15 @@ def make_figure(
     mindate = min(all_sta)
     maxdate = max(all_sta)
     fig, axes = plt.subplots(len(PANELS), 1, figsize=(12, 9), dpi=150)
-    for ax, (key, title, ylabel, ylim) in zip(axes, PANELS):
-        for name in sorted(series):
+    names = sorted(series)
+    for ax, (_pid, key, title, ylabel, ylim, _hline) in zip(axes, PANELS):
+        for idx, name in enumerate(names):
             s = series[name]
-            ax.plot(s["sta"], s[key], ".", ms=3, label=name)
+            c = _series_color(name, idx)
+            ax.plot(s["sta"], s[key], ".", ms=3, label=name, color=c)
+            if trend and key in trend and name in trend[key]:
+                td, tv = trend[key][name]
+                ax.plot(td, tv, "-", lw=2.5, color=c, alpha=0.9, zorder=3)
         ax.set_title(title)
         ax.set_ylabel(ylabel)
         ax.grid(True)
@@ -246,15 +394,166 @@ def _latest_table(series: dict[str, dict[str, list[Any]]]) -> str:
     return "\n".join(rows)
 
 
+def _js_date(d: datetime.datetime) -> str:
+    return d.strftime("%Y-%m-%d")
+
+
+def _panel_figures(
+    series: dict[str, dict[str, list[Any]]],
+    trend: dict[str, dict[str, tuple[list, list]]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Plotly data / layout of each panel (one entry per panel key)."""
+    names = sorted(series)
+    all_sta = [d for s in series.values() for d in s["sta"]]
+    x0, x1 = _js_date(min(all_sta)), _js_date(max(all_sta))
+    out: dict[str, dict[str, Any]] = {}
+    for pid, key, title, ylabel, ylim, hline in PANELS:
+        traces = []
+        for idx, name in enumerate(names):
+            s = series[name]
+            c = _series_color(name, idx)
+            # one entry per point: (period end, KPI, envelop, nb, bias)
+            custom = [
+                [
+                    _js_date(s["sto"][i]),
+                    s["kpi"][i],
+                    s["env"][i],
+                    s["nb"][i],
+                    s["bias"][i],
+                ]
+                for i in range(len(s["sta"]))
+            ]
+            traces.append(
+                {
+                    "x": [_js_date(d) for d in s["sta"]],
+                    "y": s[key],
+                    "mode": "markers",
+                    "type": "scatter",
+                    "name": name,
+                    "legendgroup": name,
+                    "showlegend": True,
+                    "marker": {"size": 5, "color": c, "opacity": 0.75},
+                    "customdata": custom,
+                    "hovertemplate": (
+                        "<b>%{x}</b> (period end %{customdata[0]})<br>"
+                        "KPI: %{customdata[1]:.2f} %<br>"
+                        "envelop: %{customdata[2]:.2f} m<br>"
+                        "nb: %{customdata[3]}<br>"
+                        "bias: %{customdata[4]:+.2f} m"
+                        "<extra>" + name + "</extra>"
+                    ),
+                }
+            )
+            if trend and key in trend and name in trend[key]:
+                td, tv = trend[key][name]
+                traces.append(
+                    {
+                        "x": [_js_date(d) for d in td],
+                        "y": tv,
+                        "mode": "lines",
+                        "type": "scatter",
+                        "name": name,
+                        "legendgroup": name,
+                        "showlegend": False,
+                        "line": {"width": 3.5, "color": c},
+                        "hoverinfo": "skip",
+                    }
+                )
+        layout: dict[str, Any] = {
+            "title": title,
+            "margin": {"l": 60, "r": 30, "t": 55, "b": 55},
+            "height": 520,
+            "dragmode": "zoom",
+            "paper_bgcolor": "#171a23",
+            "plot_bgcolor": "#171a23",
+            "font": {"color": "#d5dae3"},
+            "xaxis": {
+                "title": "start date of the 30-day period",
+                "gridcolor": "#2e3248",
+                "range": [x0, x1],
+            },
+            "yaxis": {"title": ylabel, "gridcolor": "#2e3248"},
+            "legend": {"orientation": "h", "yanchor": "bottom", "y": 1.01},
+        }
+        if ylim is not None:
+            layout["yaxis"]["range"] = list(ylim)
+        if hline is not None:
+            layout["shapes"] = [
+                {
+                    "type": "line",
+                    "x0": x0,
+                    "x1": x1,
+                    "y0": hline,
+                    "y1": hline,
+                    "line": {"color": "magenta", "width": 1},
+                }
+            ]
+        out[pid] = {"data": traces, "layout": layout}
+    return out
+
+
 def make_web_page(
     series: dict[str, dict[str, list[Any]]],
     input_dir: str,
     n_corrupt: int,
     output_html: str,
     figure_name: str = FIGURE_NAME,
+    trend: dict[str, dict[str, tuple[list, list]]] | None = None,
+    trend_degree: int = TREND_DEGREE,
+    trend_window_days: int = TREND_WINDOW_DAYS,
 ) -> None:
-    """Write the ``index.html`` page embedding *figure_name*."""
+    """Write the ``index.html`` page (static figure + interactive tabs)."""
+    from plotly.offline import get_plotlyjs
+
     n_files = sum(len(s["sta"]) for s in series.values())
+    trend_desc = (
+        f"degree-{trend_degree} polynomial, {trend_window_days}-day backward window"
+    )
+    # one tab per panel (the two KPI panels share the data key "kpi" but
+    # have distinct limits, so each panel gets its own unique id)
+    tabbuttons = []
+    tabpanels = []
+    scripts = []
+    for pid, _key, title, _ylabel, _ylim, _hline in PANELS:
+        active = " active" if pid == "kpi" else ""
+        tabbuttons.append(
+            f'<button class="tabbtn{active}" data-tab="{pid}">{html.escape(title)}</button>'
+        )
+        tabpanels.append(
+            f'<div class="tabpanel{active}" id="{pid}">'
+            f'<div class="plotdiv" id="plot-{pid}"></div></div>'
+        )
+        fig = _panel_figures(series, trend)[pid]
+        scripts.append(
+            'Plotly.newPlot("plot-{pid}", {data}, {layout}, '
+            "{{scrollZoom: true, displaylogo: false}});".format(
+                pid=pid,
+                data=json.dumps(fig["data"]),
+                layout=json.dumps(fig["layout"]),
+            )
+        )
+    tab_js = """
+function showTab(pid) {
+    document.querySelectorAll('.tabpanel').forEach(function (p) {
+        p.classList.remove('active');
+    });
+    document.querySelectorAll('.tabbtn').forEach(function (b) {
+        b.classList.remove('active');
+    });
+    document.getElementById(pid).classList.add('active');
+    var btn = document.querySelector('.tabbtn[data-tab="' + pid + '"]');
+    if (btn) {
+        btn.classList.add('active');
+        var plot = document.getElementById('plot-' + pid);
+        if (plot && window.Plotly) {
+            Plotly.Plots.resize(plot);
+        }
+    }
+}
+document.querySelectorAll('.tabbtn').forEach(function (b) {
+    b.addEventListener('click', function () { showTab(b.dataset.tab); });
+});
+"""
     page = _HTML_TEMPLATE.substitute(
         now=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         figure=html.escape(figure_name),
@@ -262,6 +561,11 @@ def make_web_page(
         input_dir=html.escape(input_dir),
         n_files=n_files,
         n_corrupt=n_corrupt,
+        trend_desc=html.escape(trend_desc),
+        tabbuttons="\n".join(tabbuttons),
+        tabpanels="\n".join(tabpanels),
+        plotlyjs=get_plotlyjs(),
+        plotscripts="\n".join([tab_js]) + "\n" + "\n".join(scripts),
     )
     with open(output_html, "w") as fid:
         fid.write(page)
@@ -273,8 +577,10 @@ def get_parser() -> argparse.ArgumentParser:
         prog="kpiplot",
         description=(
             "KPI-1d monitoring: read the kpi_output files written by "
-            "kpihs and publish the figure (PNG) and the web page "
-            "(index.html) of the KPI and its PIs with respect to time"
+            "kpihs and publish the static figure (PNG) and the web page "
+            "(index.html: static figure + one interactive Plotly figure "
+            "per panel, with a bold rolling least-squares polynomial "
+            "trend per series)"
         ),
     )
     parser.add_argument(
@@ -290,7 +596,21 @@ def get_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--figure-name",
         default=FIGURE_NAME,
-        help="name of the PNG figure [default: %(default)s]",
+        help="name of the static PNG figure [default: %(default)s]",
+    )
+    parser.add_argument(
+        "--trend-degree",
+        type=int,
+        default=TREND_DEGREE,
+        help="degree of the rolling least-squares polynomial trend "
+        "[default: %(default)s]",
+    )
+    parser.add_argument(
+        "--trend-window-days",
+        type=int,
+        default=TREND_WINDOW_DAYS,
+        help="length in days of the backward sliding window of the trend "
+        "[default: %(default)s]",
     )
     parser.add_argument("--verbose", action="store_true", default=False)
     return parser
@@ -316,13 +636,32 @@ def entrypoint() -> None:
         len(series),
         n_corrupt,
     )
+    trend = {
+        key: {
+            name: rolling_trend(
+                s["sta"],
+                s[key],
+                args.trend_degree,
+                args.trend_window_days,
+            )
+            for name, s in series.items()
+        }
+        for key in TREND_KEYS
+    }
     os.makedirs(args.web_dir, exist_ok=True)
     output_png = os.path.join(args.web_dir, args.figure_name)
-    make_figure(series, output_png)
+    make_figure(series, output_png, trend)
     logging.info("figure: %s", output_png)
     output_html = os.path.join(args.web_dir, WEB_PAGE_NAME)
     make_web_page(
-        series, args.input_dir, n_corrupt, output_html, args.figure_name
+        series,
+        args.input_dir,
+        n_corrupt,
+        output_html,
+        args.figure_name,
+        trend,
+        args.trend_degree,
+        args.trend_window_days,
     )
     logging.info("web page: %s", output_html)
 

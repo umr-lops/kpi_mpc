@@ -31,7 +31,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 docs = ["sphinx", "furo", "sphinx-argparse"]
-plot = ["matplotlib"]
+plot = ["matplotlib", "plotly"]
 [project.urls]
 # homepage = ""
 documentation = "https://kpi-mpc.readthedocs.io"

@@ -55,10 +55,19 @@ kpiplot (KPI-1d monitoring figure and web page)
 -----------------------------------------------
 
 Reads all the ``kpi_output_*.txt`` files of the ``kpihs`` output directory
-and writes a PNG figure (KPI, envelop, number of colocations, bias as a
-function of the start date of the analysed period) and an ``index.html``
-page embedding it into the web directory.  Requires the ``plot`` extra
-(``matplotlib``).
+and writes into the web directory:
+
+- the static 5-panel PNG figure (KPI, KPI zoom, envelop, number of
+  colocations, bias as a function of the start date of the analysed
+  period), and
+- an ``index.html`` page with the static figure, one **interactive**
+  figure per panel (Plotly, self-contained: drag to zoom, hover of every
+  point at the native daily resolution, legend toggling) displayed in
+  tabs, and a table of the latest values per series.
+
+Each figure overlays a bold **rolling least-squares polynomial trend**
+per series (``--trend-degree``, ``--trend-window-days``).  Requires the
+``plot`` extra (``matplotlib`` + ``plotly``).
 
 .. argparse::
    :module: kpimpc.kpiplot

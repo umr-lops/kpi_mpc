@@ -22,3 +22,4 @@ dependencies:
   - h5netcdf
   - dask
   - matplotlib
+  - plotly
