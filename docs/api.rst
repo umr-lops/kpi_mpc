@@ -30,3 +30,5 @@ KPI-1d monitoring figure
 .. automodule:: kpimpc.kpiplot
    :members: read_kpi_outputs, rolling_trend, make_figure, make_web_page,
       get_parser, entrypoint
+
+.. autodata:: kpimpc.kpiplot.DEFAULT_VISIBLE_SERIES

@@ -7,6 +7,7 @@ import os
 import pytest
 
 from kpimpc.kpiplot import (
+    DEFAULT_VISIBLE_SERIES,
     FIGURE_NAME,
     TREND_DEGREE,
     TREND_WINDOW_DAYS,
@@ -143,6 +144,71 @@ def test_make_web_page_with_trend(tmp_path):
     assert "180-day backward window" in content
 
 
+def make_input_dir_mixed(tmp_path):
+    """An old S1A series and a new S1C series (daily, 2 points)."""
+    d = str(tmp_path / "kpi")
+    os.makedirs(d)
+    write_output(
+        d,
+        "S1A",
+        "wv1",
+        "20210501",
+        "96.1 2021-03-31 00:00:00 2021-04-30 00:00:00 1.2 1000 0.10 0.50",
+    )
+    write_output(
+        d,
+        "S1C",
+        "wv1",
+        "20210501",
+        "95.0 2021-04-01 00:00:00 2021-05-01 00:00:00 1.1 950 0.05 0.40",
+    )
+    write_output(
+        d,
+        "S1C",
+        "wv1",
+        "20210502",
+        "95.2 2021-04-02 00:00:00 2021-05-02 00:00:00 1.1 951 0.05 0.40",
+    )
+    return d
+
+
+def test_make_web_page_default_visibility(tmp_path):
+    d = make_input_dir_mixed(tmp_path)
+    series, n_corrupt = read_kpi_outputs(d)
+    html_ff = str(tmp_path / "index.html")
+    make_web_page(series, d, n_corrupt, html_ff, "other.png")
+    content = open(html_ff, encoding="utf-8").read()
+    # S1A (not in DEFAULT_VISIBLE_SERIES) is hidden at first display
+    assert (
+        '"name": "S1A_wv1", "legendgroup": "S1A_wv1", '
+        '"showlegend": true, "visible": false' in content
+    )
+    # S1C is shown by default
+    assert (
+        '"name": "S1C_wv1", "legendgroup": "S1C_wv1", '
+        '"showlegend": true, "visible": true' in content
+    )
+    # the legend click handler keeps the x-axis in sync with the
+    # visible series (widens when S1A is toggled on)
+    assert "plotly_legendclick" in content
+    assert "updateXRange" in content
+    # the initial x-range spans the visible series only (S1C:
+    # 2021-04-01..2021-04-02, plus the 1-day minimum padding)
+    assert '"range": ["2021-03-31", "2021-04-03"]' in content
+    assert "By default only S1C_wv1 are shown" in content
+
+
+def test_make_web_page_default_visibility_fallback(tmp_path):
+    # no series of DEFAULT_VISIBLE_SERIES is present: nothing is hidden
+    d = make_input_dir(tmp_path)
+    series, n_corrupt = read_kpi_outputs(d)
+    html_ff = str(tmp_path / "index.html")
+    make_web_page(series, d, n_corrupt, html_ff, "other.png")
+    content = open(html_ff, encoding="utf-8").read()
+    assert '"visible": false' not in content
+    assert "By default only" not in content
+
+
 def test_rolling_trend_regresses(tmp_path):
     # a straight line must be recovered by the rolling fit
     sta = [
@@ -197,6 +263,28 @@ def test_rolling_trend_reduces_degree_when_few_points():
     assert len(td) == len(tv) > 0
 
 
+def test_rolling_trend_unique_dates_mixed_spacing():
+    # mixed 15-day and daily spacing (the S1C/S1D production case): each
+    # calendar day must carry a single trend value (no overlapping
+    # segments, i.e. no sawtooth zig-zag on the bold trend line)
+    sta = [
+        datetime.datetime(2026, 1, 1) + datetime.timedelta(days=15 * i)
+        for i in range(10)
+    ]
+    last15 = sta[-1]
+    sta += [last15 + datetime.timedelta(days=i) for i in range(1, 40)]
+    values = [90.0 + 0.05 * i for i in range(len(sta))]
+    td, tv = rolling_trend(sta, values, degree=5, window_days=365)
+    assert len(td) == len(tv) > 0
+    # strictly increasing dates: one value per calendar day
+    assert all(b > a for a, b in zip(td, td[1:]))
+    # the trend stays inside the data extent
+    assert td[0] >= sta[0]
+    assert td[-1] <= sta[-1]
+    # it ends at the last point
+    assert td[-1] == sta[-1]
+
+
 def _entrypoint_args(d, web):
     return type(
         "A",
@@ -207,6 +295,7 @@ def _entrypoint_args(d, web):
             "figure_name": FIGURE_NAME,
             "trend_degree": TREND_DEGREE,
             "trend_window_days": TREND_WINDOW_DAYS,
+            "default_series": ",".join(DEFAULT_VISIBLE_SERIES),
             "verbose": False,
         },
     )()
