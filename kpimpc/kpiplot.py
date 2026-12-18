@@ -455,10 +455,11 @@ def _panel_figures(
     """Plotly data / layout of each panel (one entry per panel key).
 
     The series not listed in *default_series* are created with
-    ``visible: false`` (hidden at first display, still toggleable from
-    the legend) and the initial x-axis range spans the visible series
-    only (the client-side ``plotly_legendclick`` handler keeps the
-    range in sync with the visible series on every toggle).
+    ``visible: "legendonly"`` (not drawn at first display but still
+    listed in the legend, so the user can toggle them on) and the
+    initial x-axis range spans the visible series only (the client-side
+    ``plotly_restyle`` handler keeps the range in sync with the visible
+    series on every toggle).
     """
     names = sorted(series)
     hidden = _hidden_series(series, default_series)
@@ -503,7 +504,10 @@ def _panel_figures(
                     "name": name,
                     "legendgroup": name,
                     "showlegend": True,
-                    "visible": name not in hidden,
+                    # hidden series stay in the legend (toggleable) but are
+                    # not drawn on the plot: "legendonly", not false
+                    # (false would remove them from the legend entirely)
+                    "visible": "legendonly" if name in hidden else True,
                     "marker": {"size": 5, "color": c, "opacity": 0.75},
                     "customdata": custom,
                     "hovertemplate": (
@@ -527,7 +531,7 @@ def _panel_figures(
                         "name": name,
                         "legendgroup": name,
                         "showlegend": False,
-                        "visible": name not in hidden,
+                        "visible": "legendonly" if name in hidden else True,
                         "line": {"width": 3.5, "color": c},
                         "hoverinfo": "skip",
                     }
@@ -581,8 +585,11 @@ def make_web_page(
     The interactive figures show by default only the series listed in
     *default_series* (see :data:`DEFAULT_VISIBLE_SERIES`); the others
     are hidden but stay clickable in the legend, and the x-axis range
-    always spans the currently visible series (a ``plotly_legendclick``
-    handler re-fits the range on every toggle).
+    always spans the currently visible series (a ``plotly_restyle``
+    handler re-fits the range on every toggle; the toggle itself is
+    applied by plotly through the restyle pipeline, after the
+    ``plotly_legendclick`` event has already fired with the old
+    visibility).
     """
     from plotly.offline import get_plotlyjs
 
@@ -616,13 +623,40 @@ def make_web_page(
             f'<div class="plotdiv" id="plot-{pid}"></div></div>'
         )
         fig = _panel_figures(series, trend, default_series)[pid]
+        # the plotly_restyle handler is bound synchronously right after the
+        # newPlot call: plotly initialises the div (and exposes its .on()
+        # event emitter) synchronously during newPlot, so it cannot be bound
+        # beforehand (div.on is not a function) and the newPlot promise is
+        # not used (it does not always settle).
+        # The x-range is recomputed on plotly_restyle, NOT on
+        # plotly_legendclick: plotly fires plotly_legendclick BEFORE the
+        # visibility toggle is applied (the toggle is deferred by
+        # config.doubleClickDelay, 500 ms by default, to disambiguate
+        # single from double clicks) and is then applied through the
+        # restyle pipeline, which emits plotly_restyle only after
+        # gd.data[i].visible has been updated.
+        data_js = json.dumps(fig["data"])
+        layout_js = json.dumps(fig["layout"])
         scripts.append(
-            'Plotly.newPlot("plot-{pid}", {data}, {layout}, '
-            "{{scrollZoom: true, displaylogo: false}});".format(
-                pid=pid,
-                data=json.dumps(fig["data"]),
-                layout=json.dumps(fig["layout"]),
-            )
+            'Plotly.newPlot("plot-'
+            + pid
+            + '", '
+            + data_js
+            + ", "
+            + layout_js
+            + ", {scrollZoom: true, displaylogo: false});"
+            + "(function () {"
+            + "var gd = document.getElementById('plot-"
+            + pid
+            + "');"
+            + "if (gd && typeof gd.on === 'function') {"
+            + "gd.on('plotly_restyle', function () {"
+            + "updateXRange('"
+            + pid
+            + "');"
+            + "});"
+            + "}"
+            + "})();"
         )
     tab_js = (
         """
@@ -646,14 +680,18 @@ function showTab(pid) {
 document.querySelectorAll('.tabbtn').forEach(function (b) {
     b.addEventListener('click', function () { showTab(b.dataset.tab); });
 });
-// on every legend toggle, the x-axis spans the visible series
-// (widens when S1A/S1B are shown, narrows when they are hidden)
+// on every legend toggle (applied through plotly's restyle pipeline,
+// which emits plotly_restyle once gd.data[i].visible is up to date),
+// the x-axis spans the visible series (widens when S1A/S1B are shown,
+// narrows when they are hidden)
 function updateXRange(pid) {
     var gd = document.getElementById('plot-' + pid);
     if (!gd || !gd.data || !window.Plotly) { return; }
     var lo = Infinity, hi = -Infinity;
     gd.data.forEach(function (tr) {
-        if (tr.visible === false || !tr.x) { return; }
+        // "drawn on the plot" = visible is true (or unset); both false and
+        // "legendonly" mean the trace is not drawn
+        if (tr.visible === false || tr.visible === 'legendonly' || !tr.x) { return; }
         tr.x.forEach(function (x) {
             var t = Date.parse(x);
             if (t < lo) { lo = t; }
@@ -666,13 +704,18 @@ function updateXRange(pid) {
         + str(X_RANGE_PAD)
         + """ * (hi - lo));
     var fmt = function (t) { return new Date(t).toISOString().slice(0, 10); };
-    Plotly.relayout(gd, {'xaxis.range': [fmt(lo - pad), fmt(hi + pad)]});
+    var range = [fmt(lo - pad), fmt(hi + pad)];
+    var cur = gd.layout && gd.layout.xaxis && gd.layout.xaxis.range;
+    // avoid a redundant relayout when the range does not change
+    if (cur && cur.length === 2 && cur[0] === range[0] && cur[1] === range[1]) {
+        return;
+    }
+    Plotly.relayout(gd, {'xaxis.range': range});
 }
-document.querySelectorAll('.plotdiv').forEach(function (div) {
-    div.on('plotly_legendclick', function () {
-        updateXRange(div.id.slice('plot-'.length));
-    });
-});
+// the restyle handler is attached per-plot right after newPlot (see the
+// scripts below): plotly only exposes the div's .on() event emitter once
+// the plot has been initialised, so it cannot be bound before the newPlot
+// call.
 """
     )
     page = _HTML_TEMPLATE.substitute(

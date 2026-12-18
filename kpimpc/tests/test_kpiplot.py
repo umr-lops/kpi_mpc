@@ -178,24 +178,50 @@ def test_make_web_page_default_visibility(tmp_path):
     html_ff = str(tmp_path / "index.html")
     make_web_page(series, d, n_corrupt, html_ff, "other.png")
     content = open(html_ff, encoding="utf-8").read()
-    # S1A (not in DEFAULT_VISIBLE_SERIES) is hidden at first display
+    # S1A (not in DEFAULT_VISIBLE_SERIES) is hidden at first display but
+    # stays in the legend (toggleable): "legendonly", not false (false
+    # would remove it from the legend entirely)
     assert (
         '"name": "S1A_wv1", "legendgroup": "S1A_wv1", '
-        '"showlegend": true, "visible": false' in content
+        '"showlegend": true, "visible": "legendonly"' in content
     )
     # S1C is shown by default
     assert (
         '"name": "S1C_wv1", "legendgroup": "S1C_wv1", '
         '"showlegend": true, "visible": true' in content
     )
-    # the legend click handler keeps the x-axis in sync with the
-    # visible series (widens when S1A is toggled on)
-    assert "plotly_legendclick" in content
+    # the restyle handler keeps the x-axis in sync with the visible
+    # series (widens when S1A is toggled on). It listens to
+    # plotly_restyle (not plotly_legendclick) because plotly fires
+    # plotly_legendclick BEFORE the visibility toggle is applied (the
+    # toggle is deferred by config.doubleClickDelay, 500 ms by default,
+    # to disambiguate single from double clicks) and is then applied
+    # through the restyle pipeline, which emits plotly_restyle only
+    # after gd.data[i].visible has been updated.
+    # (the plotly bundle embedded in the page also contains the string
+    # "plotly_legendclick", so only the page-script binding is checked)
+    assert "plotly_restyle" in content
+    assert "gd.on('plotly_legendclick'" not in content
     assert "updateXRange" in content
     # the initial x-range spans the visible series only (S1C:
     # 2021-04-01..2021-04-02, plus the 1-day minimum padding)
     assert '"range": ["2021-03-31", "2021-04-03"]' in content
     assert "By default only S1C_wv1 are shown" in content
+    # regression: the restyle handler must be bound synchronously right
+    # after the newPlot call (the div's .on() emitter only exists once
+    # plotly has initialised the plot, which happens during newPlot).
+    # Binding it before newPlot crashed the whole script (div.on is not
+    # a function) and no figure rendered.
+    assert 'Plotly.newPlot("plot-kpi", ' in content
+    assert "gd.on('plotly_restyle'" in content
+    assert "typeof gd.on === 'function'" in content
+    # the broken pre-newPlot bindings must be gone
+    assert "div.on('plotly_restyle'" not in content
+    assert "div.on('plotly_legendclick'" not in content
+    assert "div.addEventListener('plotly_legendclick'" not in content
+    # the newPlot promise must not be relied on (it does not always
+    # settle, which silently skipped the handler)
+    assert ".then(function () {var gd" not in content
 
 
 def test_make_web_page_default_visibility_fallback(tmp_path):
@@ -206,6 +232,7 @@ def test_make_web_page_default_visibility_fallback(tmp_path):
     make_web_page(series, d, n_corrupt, html_ff, "other.png")
     content = open(html_ff, encoding="utf-8").read()
     assert '"visible": false' not in content
+    assert '"visible": "legendonly"' not in content
     assert "By default only" not in content
 
 
