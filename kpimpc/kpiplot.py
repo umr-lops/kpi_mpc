@@ -20,9 +20,9 @@ The command writes into the web directory:
     legend widens the x-axis to the visible series,
   * a table of the latest values per series.
 
-Each figure (static and interactive) overlays a bold **rolling
-least-squares polynomial trend** per series (see :func:`rolling_trend`
-and the ``--trend-*`` options).
+The page opens with a diagnostic of the input data over the last 60 days
+(see :mod:`kpimpc.kpidiag`).  Each long-term figure overlays a bold
+**rolling median** per series (see :func:`rolling_trend`).
 
 ::
 
@@ -51,7 +51,8 @@ import numpy as np
 
 _TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}$")
 
-from kpimpc.config import DATA_ROOT, OUTPUTDIR_KPI_1D
+from kpimpc.config import DATA_ROOT, DIR_L2F_WV_DAILY, OUTPUTDIR_KPI_1D
+from kpimpc.kpidiag import DIAG_DAYS, diagnostic_section
 
 #: Name of the static figure written in the web directory.
 FIGURE_NAME = "kpi1d_hs_wv_wrt_time.png"
@@ -64,10 +65,8 @@ DEFAULT_WEB_DIR = os.path.join(
     DATA_ROOT, "cache", "public", "http", "mpc-sentinel1", "kpi"
 )
 
-#: Default degree of the rolling least-squares polynomial trend.
-TREND_DEGREE = 5
-#: Default length (days) of the backward sliding window of the trend.
-TREND_WINDOW_DAYS = 365
+#: Default length (days) of the centred window of the median trend.
+TREND_WINDOW_DAYS = 31
 #: Series shown by default in the interactive figures (the two latest
 #: satellites).  The other series stay listed in the legend: a legend
 #: click shows them back and the x-axis then spans the visible series.
@@ -177,30 +176,31 @@ code { color:var(--accent); }
 KPI-1d and associated PIs (envelop, number of colocations, bias) as a function of
 the start date of the analysed 30-day period. Updated $now.</p>
 </header>
-<h2>Static figure</h2>
-<div class="card">
-<img class="plot" src="$figure" alt="KPI-1d monitoring figure (static)">
-<p class="hint">5-panel figure with the bold rolling least-squares polynomial
-trend ($trend_desc) per series.
-<a href="$figure">Open the PNG</a>.</p>
-</div>
-<h2>Interactive figures</h2>
+$diagnostic
+<h2>Long-term KPI</h2>
 <div class="card">
 <p class="hint">One figure per panel: drag to zoom, double-click to reset,
 scroll to zoom, hover a point for its values (native daily resolution).
-The bold line is the rolling least-squares polynomial trend
+The bold line is the rolling median
 ($trend_desc); clicking a series in the legend toggles it.
 $default_note</p>
 <div class="tabs">$tabbuttons</div>
 $tabpanels
 </div>
-<h2>Latest values</h2>
+<h2>Latest KPI values, all units</h2>
 <div class="card">
 <table>
 <tr><th>unit / WV</th><th>period end</th><th>KPI</th><th>envelop</th>
 <th>nb</th><th>bias</th></tr>
 $table
 </table>
+</div>
+<h2>Static figure</h2>
+<div class="card">
+<img class="plot" src="$figure" alt="KPI-1d monitoring figure (static)">
+<p class="hint">5-panel figure with the bold rolling median
+($trend_desc) per series.
+<a href="$figure">Open the PNG</a>.</p>
 </div>
 <footer>
 Source: <code>$input_dir</code> ($n_files files, $n_corrupt corrupt) —
@@ -296,23 +296,14 @@ def read_kpi_outputs(
 def rolling_trend(
     sta: list[datetime.datetime],
     values: list[float],
-    degree: int = TREND_DEGREE,
     window_days: int = TREND_WINDOW_DAYS,
 ) -> tuple[list[datetime.datetime], list[float]]:
-    """Bold rolling least-squares polynomial trend of *values* vs *sta*.
+    """Rolling median of *values* vs *sta*, in a centred window.
 
-    For every date ``t`` of *sta*, a polynomial of at most *degree*
-    (reduced to ``min(degree, n - 1)`` when the window holds too few
-    points) is fitted by least squares to the finite values of the
-    previous *window_days* days (backward window, inclusive), and the
-    fit is evaluated on the whole-day grid of the half-open interval
-    since the previous point, ``(t_prev, t]`` (or
-    ``[t - window_days, t]`` for the first point).  Each calendar day
-    therefore carries a **single** trend value, from the most recent
-    fit: the pieces cannot overlap, so the curve stays smooth even
-    when the point spacing is irregular (e.g. a mix of 15-day and
-    daily points).  Dates with fewer than 2 finite values in the
-    window are skipped.
+    For every date with a finite value, the median of the finite values
+    less than ``window_days / 2`` days away.  The curve therefore never
+    leaves the range of the data (a polynomial fit overshoots at the ends
+    of the series and around short anomalies).
 
     Returns ``(trend_dates, trend_values)`` (empty when the series has
     fewer than 2 finite values).
@@ -322,34 +313,11 @@ def rolling_trend(
     ok = np.isfinite(y)
     if ok.sum() < 2:
         return [], []
-    anchors = np.where(ok)[0]
-    xs_all: list[float] = []
-    ys_all: list[float] = []
-    for a, i in enumerate(anchors):
-        sel = ok & (x >= x[i] - window_days) & (x <= x[i])
-        xi, yi = x[sel], y[sel]
-        if len(xi) < 2:
-            continue
-        deg = min(degree, len(xi) - 1)
-        # fit in days relative to t (keeps the conditioning)
-        coef = np.polyfit(xi - x[i], yi, deg)
-        # half-open interval since the previous point (whole days), so
-        # that consecutive fits never share more than the boundary
-        if a == 0:
-            start = int(x[i])
-        else:
-            start = int(max(x[anchors[a - 1]] + 1, x[i] - window_days))
-        # whole-day offsets from t down to (and including) start
-        offsets = -np.arange(int(x[i]) - start + 1)
-        seg = np.polyval(coef, offsets)
-        xs_all.extend((x[i] + offsets).tolist())
-        ys_all.extend(seg.tolist())
-    if not xs_all:
-        return [], []
-    order = np.argsort(xs_all, kind="stable")
-    xs = [xs_all[i] for i in order]
-    ys = [ys_all[i] for i in order]
-    return [datetime.datetime.fromordinal(int(v)) for v in xs], ys
+    x, y = x[ok], y[ok]
+    trend = [
+        float(np.median(y[np.abs(x - xi) <= window_days / 2.0])) for xi in x
+    ]
+    return [d for d, keep in zip(sta, ok) if keep], trend
 
 
 def _series_color(name: str, index: int) -> str:
@@ -576,9 +544,9 @@ def make_web_page(
     output_html: str,
     figure_name: str = FIGURE_NAME,
     trend: dict[str, dict[str, tuple[list, list]]] | None = None,
-    trend_degree: int = TREND_DEGREE,
     trend_window_days: int = TREND_WINDOW_DAYS,
     default_series: tuple[str, ...] = DEFAULT_VISIBLE_SERIES,
+    diagnostic: tuple[str, str] = ("", ""),
 ) -> None:
     """Write the ``index.html`` page (static figure + interactive tabs).
 
@@ -594,7 +562,7 @@ def make_web_page(
     from plotly.offline import get_plotlyjs
 
     n_files = sum(len(s["sta"]) for s in series.values())
-    trend_desc = f"degree-{trend_degree} polynomial, {trend_window_days}-day backward window"
+    trend_desc = f"{trend_window_days}-day centred window"
     hidden = sorted(_hidden_series(series, default_series))
     shown = sorted(set(series) - set(hidden))
     if hidden:
@@ -661,10 +629,10 @@ def make_web_page(
     tab_js = (
         """
 function showTab(pid) {
-    document.querySelectorAll('.tabpanel').forEach(function (p) {
+    document.querySelectorAll('.tabpanel:not(.dtabpanel)').forEach(function (p) {
         p.classList.remove('active');
     });
-    document.querySelectorAll('.tabbtn').forEach(function (b) {
+    document.querySelectorAll('.tabbtn:not(.dtabbtn)').forEach(function (b) {
         b.classList.remove('active');
     });
     document.getElementById(pid).classList.add('active');
@@ -677,7 +645,7 @@ function showTab(pid) {
         }
     }
 }
-document.querySelectorAll('.tabbtn').forEach(function (b) {
+document.querySelectorAll('.tabbtn:not(.dtabbtn)').forEach(function (b) {
     b.addEventListener('click', function () { showTab(b.dataset.tab); });
 });
 // on every legend toggle (applied through plotly's restyle pipeline,
@@ -725,12 +693,13 @@ function updateXRange(pid) {
         input_dir=html.escape(input_dir),
         n_files=n_files,
         n_corrupt=n_corrupt,
+        diagnostic=diagnostic[0],
         trend_desc=html.escape(trend_desc),
         default_note=default_note,
         tabbuttons="\n".join(tabbuttons),
         tabpanels="\n".join(tabpanels),
         plotlyjs=get_plotlyjs(),
-        plotscripts="\n".join([tab_js]) + "\n" + "\n".join(scripts),
+        plotscripts="\n".join([tab_js, *scripts, diagnostic[1]]),
     )
     with open(output_html, "w", encoding="utf-8") as fid:
         fid.write(page)
@@ -744,8 +713,8 @@ def get_parser() -> argparse.ArgumentParser:
             "KPI-1d monitoring: read the kpi_output files written by "
             "kpihs and publish the static figure (PNG) and the web page "
             "(index.html: static figure + one interactive Plotly figure "
-            "per panel, with a bold rolling least-squares polynomial "
-            "trend per series)"
+            "per panel, with a bold rolling median per series, and a "
+            "diagnostic of the L2F data over the last days)"
         ),
     )
     parser.add_argument(
@@ -764,17 +733,10 @@ def get_parser() -> argparse.ArgumentParser:
         help="name of the static PNG figure [default: %(default)s]",
     )
     parser.add_argument(
-        "--trend-degree",
-        type=int,
-        default=TREND_DEGREE,
-        help="degree of the rolling least-squares polynomial trend "
-        "[default: %(default)s]",
-    )
-    parser.add_argument(
         "--trend-window-days",
         type=int,
         default=TREND_WINDOW_DAYS,
-        help="length in days of the backward sliding window of the trend "
+        help="length in days of the centred window of the median trend "
         "[default: %(default)s]",
     )
     parser.add_argument(
@@ -783,6 +745,25 @@ def get_parser() -> argparse.ArgumentParser:
         help="comma-separated series shown by default in the interactive "
         "figures; the others are hidden but stay clickable in the legend "
         "and the x-axis spans the visible series [default: %(default)s]",
+    )
+    parser.add_argument(
+        "--diag-days",
+        type=int,
+        default=DIAG_DAYS,
+        help="number of days of the data diagnostic, 0 to skip it "
+        "[default: %(default)s]",
+    )
+    parser.add_argument(
+        "--diag-l2f-dir",
+        default=DIR_L2F_WV_DAILY,
+        help="directory of the daily WV L2F files read by the data "
+        "diagnostic [default: %(default)s]",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="processes reading the L2F files [default: %(default)s]",
     )
     parser.add_argument("--verbose", action="store_true", default=False)
     return parser
@@ -813,7 +794,6 @@ def entrypoint() -> None:
             name: rolling_trend(
                 s["sta"],
                 s[key],
-                args.trend_degree,
                 args.trend_window_days,
             )
             for name, s in series.items()
@@ -827,6 +807,23 @@ def entrypoint() -> None:
     output_png = os.path.join(args.web_dir, args.figure_name)
     make_figure(series, output_png, trend)
     logging.info("figure: %s", output_png)
+    diagnostic = ("", "")
+    if args.diag_days > 0:
+        try:
+            diagnostic = diagnostic_section(
+                series,
+                args.web_dir,
+                args.diag_l2f_dir,
+                args.diag_days,
+                args.workers,
+            )
+        except Exception:  # the KPI page must be published anyway
+            logging.exception("data diagnostic failed")
+            diagnostic = (
+                "<h2>Data diagnostic</h2><p>Not available: the diagnostic "
+                "failed, see the kpiplot log.</p>",
+                "",
+            )
     output_html = os.path.join(args.web_dir, WEB_PAGE_NAME)
     make_web_page(
         series,
@@ -835,9 +832,9 @@ def entrypoint() -> None:
         output_html,
         args.figure_name,
         trend,
-        args.trend_degree,
         args.trend_window_days,
         default_series,
+        diagnostic,
     )
     logging.info("web page: %s", output_html)
 
