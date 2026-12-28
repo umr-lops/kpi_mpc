@@ -38,4 +38,5 @@ KPI-1d data diagnostic
 
 .. automodule:: kpimpc.kpidiag
    :members: load_records, read_l2f_day, flag_records, daily_table,
-      find_events, kpi_without_flagged, diagnostic_section
+      find_events, compute_kpi, kpi_without_flagged, series_without_ipf,
+      diagnostic_section

@@ -52,7 +52,13 @@ import numpy as np
 _TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}$")
 
 from kpimpc.config import DATA_ROOT, DIR_L2F_WV_DAILY, OUTPUTDIR_KPI_1D
-from kpimpc.kpidiag import DIAG_DAYS, diagnostic_section
+from kpimpc.kpidiag import (
+    DEGRADED_IPF,
+    DIAG_DAYS,
+    WITHOUT_IPF_CSV,
+    diagnostic_section,
+    series_without_ipf,
+)
 
 #: Name of the static figure written in the web directory.
 FIGURE_NAME = "kpi1d_hs_wv_wrt_time.png"
@@ -159,6 +165,7 @@ th { color:var(--muted); font-weight:600; }
 .tabbtn:hover { color:var(--text); }
 .tabbtn.active { background:var(--accent); border-color:var(--accent);
                  color:#0f1117; font-weight:600; }
+.tabs .hint { margin:0; align-self:center; }
 .tabpanel { display:none; }
 .tabpanel.active { display:block; }
 .plotdiv { width:100%; height:520px; }
@@ -184,6 +191,7 @@ scroll to zoom, hover a point for its values (native daily resolution).
 The bold line is the rolling median
 ($trend_desc); clicking a series in the legend toggles it.
 $default_note</p>
+$toggle
 <div class="tabs">$tabbuttons</div>
 $tabpanels
 </div>
@@ -537,6 +545,86 @@ def _panel_figures(
     return out
 
 
+def _ipf_toggle(
+    series: dict[str, dict[str, list[Any]]],
+    without: dict[str, dict[str, list[Any]]],
+    trend: dict[str, dict[str, tuple[list, list]]] | None,
+    default_series: tuple[str, ...],
+    window_days: int,
+) -> tuple[str, str]:
+    """``(html, javascript)`` of the button with / without the degraded IPF.
+
+    *without* holds the affected series only.  The button swaps the points
+    and the trend of these series in all the long-term figures.
+    """
+    if not without:
+        return "", ""
+    merged = {**series, **without}
+    merged_trend = {
+        key: {
+            name: rolling_trend(s["sta"], s[key], window_days)
+            for name, s in merged.items()
+        }
+        for key in (trend or {})
+    }
+    swap = {}
+    for pid, fig in _panel_figures(
+        merged, merged_trend, default_series
+    ).items():
+        hit = [
+            (i, tr)
+            for i, tr in enumerate(fig["data"])
+            if tr["name"] in without
+        ]
+        swap[pid] = {
+            "idx": [i for i, _tr in hit],
+            "x": [tr["x"] for _i, tr in hit],
+            "y": [tr["y"] for _i, tr in hit],
+            "customdata": [tr.get("customdata", []) for _i, tr in hit],
+        }
+    page = (
+        f'<div class="tabs"><span class="hint">IPF {DEGRADED_IPF} data '
+        '(degraded swell, <a href="https://sar-mpc.eu/disclaimers/422">'
+        "ESA disclaimers 422</a> / "
+        '<a href="https://sar-mpc.eu/disclaimers/423">423</a>):</span>'
+        '<button class="tabbtn ipfbtn active" data-ipf="with">with'
+        "</button>"
+        '<button class="tabbtn ipfbtn" data-ipf="without">without'
+        "</button>"
+        f'<a class="hint" href="{WITHOUT_IPF_CSV}">values without (CSV)</a>'
+        "</div>"
+    )
+    script = (
+        "var IPF_WITHOUT = "
+        + json.dumps(swap)
+        + """;
+var IPF_WITH = {};
+Object.keys(IPF_WITHOUT).forEach(function (pid) {
+    var gd = document.getElementById('plot-' + pid);
+    var idx = IPF_WITHOUT[pid].idx;
+    var take = function (key) {
+        return idx.map(function (i) { return gd.data[i][key] || []; });
+    };
+    IPF_WITH[pid] = {idx: idx, x: take('x'), y: take('y'),
+                     customdata: take('customdata')};
+});
+document.querySelectorAll('.ipfbtn').forEach(function (b) {
+    b.addEventListener('click', function () {
+        document.querySelectorAll('.ipfbtn').forEach(function (o) {
+            o.classList.toggle('active', o === b);
+        });
+        var src = b.dataset.ipf === 'without' ? IPF_WITHOUT : IPF_WITH;
+        Object.keys(src).forEach(function (pid) {
+            var s = src[pid];
+            Plotly.restyle('plot-' + pid,
+                {x: s.x, y: s.y, customdata: s.customdata}, s.idx);
+        });
+    });
+});"""
+    )
+    return page, script
+
+
 def make_web_page(
     series: dict[str, dict[str, list[Any]]],
     input_dir: str,
@@ -547,6 +635,7 @@ def make_web_page(
     trend_window_days: int = TREND_WINDOW_DAYS,
     default_series: tuple[str, ...] = DEFAULT_VISIBLE_SERIES,
     diagnostic: tuple[str, str] = ("", ""),
+    without_ipf: dict[str, dict[str, list[Any]]] | None = None,
 ) -> None:
     """Write the ``index.html`` page (static figure + interactive tabs).
 
@@ -632,7 +721,7 @@ function showTab(pid) {
     document.querySelectorAll('.tabpanel:not(.dtabpanel)').forEach(function (p) {
         p.classList.remove('active');
     });
-    document.querySelectorAll('.tabbtn:not(.dtabbtn)').forEach(function (b) {
+    document.querySelectorAll('.tabbtn:not(.dtabbtn):not(.ipfbtn)').forEach(function (b) {
         b.classList.remove('active');
     });
     document.getElementById(pid).classList.add('active');
@@ -645,7 +734,7 @@ function showTab(pid) {
         }
     }
 }
-document.querySelectorAll('.tabbtn:not(.dtabbtn)').forEach(function (b) {
+document.querySelectorAll('.tabbtn:not(.dtabbtn):not(.ipfbtn)').forEach(function (b) {
     b.addEventListener('click', function () { showTab(b.dataset.tab); });
 });
 // on every legend toggle (applied through plotly's restyle pipeline,
@@ -686,7 +775,11 @@ function updateXRange(pid) {
 // call.
 """
     )
+    toggle, toggle_js = _ipf_toggle(
+        series, without_ipf or {}, trend, default_series, trend_window_days
+    )
     page = _HTML_TEMPLATE.substitute(
+        toggle=toggle,
         now=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         figure=html.escape(figure_name),
         table=_latest_table(series),
@@ -699,7 +792,7 @@ function updateXRange(pid) {
         tabbuttons="\n".join(tabbuttons),
         tabpanels="\n".join(tabpanels),
         plotlyjs=get_plotlyjs(),
-        plotscripts="\n".join([tab_js, *scripts, diagnostic[1]]),
+        plotscripts="\n".join([tab_js, *scripts, toggle_js, diagnostic[1]]),
     )
     with open(output_html, "w", encoding="utf-8") as fid:
         fid.write(page)
@@ -824,6 +917,14 @@ def entrypoint() -> None:
                 "failed, see the kpiplot log.</p>",
                 "",
             )
+    without_ipf = {}
+    if args.diag_days > 0:
+        try:
+            without_ipf = series_without_ipf(
+                series, args.web_dir, args.diag_l2f_dir, args.workers
+            )
+        except Exception:  # the KPI page must be published anyway
+            logging.exception("KPI without IPF %s failed", DEGRADED_IPF)
     output_html = os.path.join(args.web_dir, WEB_PAGE_NAME)
     make_web_page(
         series,
@@ -835,6 +936,7 @@ def entrypoint() -> None:
         args.trend_window_days,
         default_series,
         diagnostic,
+        without_ipf,
     )
     logging.info("web page: %s", output_html)
 

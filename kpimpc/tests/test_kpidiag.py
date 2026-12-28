@@ -211,3 +211,58 @@ def test_diagnostic_section_without_l2f(tmp_path):
     )
     assert "No L2F file found" in page
     assert js == ""
+
+
+def _ipf_case(tmp_path, monkeypatch):
+    """45 days of L2F, 4 of them in the degraded IPF, and three KPIs."""
+    monkeypatch.setattr(kpidiag, "DEGRADED_IPF_DAYS", (day(13), day(10)))
+    root = str(tmp_path / "l2f")
+    for i in range(1, 46):
+        bad = 10 <= i < 14
+        write_l2f(
+            root,
+            "S1C",
+            day(i),
+            ipf="004.11" if bad else "004.03",
+            bias=1.5 if bad else 0.2,
+        )
+    ends = [day(20), day(5), day(2)]
+    parts = [make_series(e, kpi=80.0) for e in ends]
+    series = {
+        "S1C_wv1": {k: [p[k][0] for p in parts] for k in parts[0]},
+        "S1A_wv1": make_series(day(5)),
+    }
+    return root, series
+
+
+def test_series_without_ipf(tmp_path, monkeypatch):
+    root, series = _ipf_case(tmp_path, monkeypatch)
+    out = kpidiag.series_without_ipf(series, str(tmp_path), root, today=TODAY)
+    assert list(out) == ["S1C_wv1"]
+    # KPI older than the degraded data: copied
+    assert out["S1C_wv1"]["kpi"][0] == 80.0
+    # the others are recomputed without the 4 days (26 days of 300 obs)
+    assert out["S1C_wv1"]["kpi"][1] > 90
+    assert out["S1C_wv1"]["nb"][1] == 26 * 300
+    assert out["S1C_wv1"]["bias"][1] == pytest.approx(0.2, abs=0.03)
+    # the input is not modified
+    assert series["S1C_wv1"]["kpi"] == [80.0] * 3
+
+
+def test_series_without_ipf_cache(tmp_path, monkeypatch):
+    root, series = _ipf_case(tmp_path, monkeypatch)
+    web = str(tmp_path)
+    first = kpidiag.series_without_ipf(series, web, root, today=TODAY)
+    # later on, the values come from the CSV: no L2F file is read
+    later = TODAY + datetime.timedelta(days=60)
+    again = kpidiag.series_without_ipf(series, web, "none", today=later)
+    assert again["S1C_wv1"]["kpi"] == first["S1C_wv1"]["kpi"]
+    # an unreadable cache is recomputed
+    (tmp_path / kpidiag.WITHOUT_IPF_CSV).write_text("series,end\na,b\n")
+    again = kpidiag.series_without_ipf(series, web, root, today=later)
+    assert again["S1C_wv1"]["kpi"] == first["S1C_wv1"]["kpi"]
+
+
+def test_series_without_ipf_not_affected(tmp_path):
+    series = {"S1C_wv1": make_series(day(5))}
+    assert kpidiag.series_without_ipf(series, str(tmp_path), "none") == {}

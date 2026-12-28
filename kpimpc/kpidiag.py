@@ -12,6 +12,7 @@ tell an operator **when** something changed and **which side** moved:
 - :func:`flag_records`: bias shifts, missing WW3, low coverage;
 - :func:`find_events`: flagged days grouped into readable events;
 - :func:`kpi_without_flagged`: KPI recomputed without the flagged data;
+- :func:`series_without_ipf`: KPI history without the degraded IPF 004.11;
 - :func:`diagnostic_section`: HTML section of the ``kpiplot`` page.
 """
 
@@ -61,6 +62,17 @@ MIN_COVERAGE = 0.5
 #: Name of the CSV file of the daily statistics, next to the page.
 CSV_NAME = "kpi1d_daily_diagnostic.csv"
 
+#: IPF version with a degraded WV swell inversion (ESA disclaimers 422 and
+#: 423), and the first / last days of its L2F files: the page can show the
+#: KPI without it.
+DEGRADED_IPF = "004.11"
+DEGRADED_IPF_DAYS = (datetime.date(2026, 10, 15), datetime.date(2026, 10, 29))
+#: Name of the CSV file of the KPI without ``DEGRADED_IPF``.  It is also
+#: the cache of the older values.
+WITHOUT_IPF_CSV = "kpi1d_without_ipf_004.11.csv"
+#: The KPIs ending in the last days are always recomputed (WW3 comes late).
+RECOMPUTE_DAYS = 25
+
 #: Known events: (unit, first day, last day or None, text, link).
 KNOWN_EVENTS: tuple[tuple[str, str, str | None, str, str], ...] = (
     (
@@ -86,6 +98,7 @@ KNOWN_EVENTS: tuple[tuple[str, str, str | None, str, str], ...] = (
     ),
 )
 
+_KPI_KEYS = ("kpi", "env", "nb", "bias")
 _VARIABLES = [
     "oswIncidenceAngle",
     "pol",
@@ -178,6 +191,10 @@ def read_l2f_day(path: str) -> list[dict[str, Any]]:
     return records
 
 
+#: Records already read by this process, by L2F path.
+_READ: dict[str, list[dict[str, Any]]] = {}
+
+
 def load_records(
     l2f_dir: str,
     first: datetime.date,
@@ -192,12 +209,13 @@ def load_records(
         for sat in sats or ACTIVE_SAR_UNITS:
             pattern = os.path.join(l2f_dir, d.strftime("%Y/%j"), sat + "_*.nc")
             paths += sorted(glob.glob(pattern))
-    if workers > 1:
+    new = [p for p in paths if p not in _READ]
+    if workers > 1 and new:
         with ProcessPoolExecutor(workers) as pool:
-            chunks = list(pool.map(read_l2f_day, paths, chunksize=4))
+            _READ.update(zip(new, pool.map(read_l2f_day, new, chunksize=4)))
     else:
-        chunks = [read_l2f_day(p) for p in paths]
-    return [r for chunk in chunks for r in chunk]
+        _READ.update((p, read_l2f_day(p)) for p in new)
+    return [r for p in paths for r in _READ[p]]
 
 
 def _names(records: list[dict[str, Any]]) -> list[str]:
@@ -289,6 +307,116 @@ def daily_table(
     return sorted(rows, key=lambda r: (r["sat"], r["wv"], r["day"], r["ipf"]))
 
 
+def compute_kpi(
+    records: list[dict[str, Any]], end: datetime.date
+) -> dict[str, float]:
+    """KPI-1d of *records* (one series) at *end*, defined as in ``kpihs``.
+
+    Returns ``kpi``, ``env``, ``nb`` and ``bias`` (NaN without data).
+    """
+    start = end - datetime.timedelta(days=KPI_DAYS)
+    prior = start - datetime.timedelta(days=ENVELOPE_DAYS)
+    kept = [r for r in records if r["n"]]
+    ref = [r["diff"] for r in kept if prior <= r["day"] < start]
+    cur = [r["diff"] for r in kept if start <= r["day"] < end]
+    nan = float("nan")
+    out = {"kpi": nan, "env": nan, "nb": 0, "bias": nan}
+    if ref:
+        out["env"] = float(np.percentile(np.abs(np.concatenate(ref)), ENVELOP))
+    if ref and cur:
+        diff = np.concatenate(cur)
+        out["kpi"] = 100.0 * float((np.abs(diff) < out["env"]).mean())
+        out["nb"] = len(diff)
+        out["bias"] = float(diff.mean())
+    return out
+
+
+def _read_cache(path: str) -> dict[tuple[str, str], dict[str, float]]:
+    """KPIs of a previous run (``WITHOUT_IPF_CSV``), if any."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, newline="", encoding="utf-8") as fid:
+            return {
+                (r["series"], r["end"]): {
+                    "kpi": float(r["kpi"]),
+                    "env": float(r["env"]),
+                    "nb": int(r["nb"]),
+                    "bias": float(r["bias"]),
+                }
+                for r in csv.DictReader(fid)
+            }
+    except (KeyError, TypeError, ValueError) as exc:
+        logging.warning("cache %s ignored (%s)", path, exc)
+        return {}
+
+
+def series_without_ipf(
+    series: dict[str, dict[str, list[Any]]],
+    web_dir: str,
+    l2f_dir: str = DIR_L2F_WV_DAILY,
+    workers: int = 1,
+    today: datetime.date | None = None,
+) -> dict[str, dict[str, list[Any]]]:
+    """KPI history of the series affected by ``DEGRADED_IPF``, without it.
+
+    Only the KPIs whose analysed or envelope period holds
+    ``DEGRADED_IPF_DAYS`` are recomputed from the L2F files, the other
+    points are copied.  The recomputed values are written to
+    ``WITHOUT_IPF_CSV`` in *web_dir* and reused by the next runs, except
+    the last ``RECOMPUTE_DAYS`` days.  Unaffected series are not
+    returned.
+    """
+    today = today or datetime.date.today()
+    span = datetime.timedelta(days=KPI_DAYS + ENVELOPE_DAYS)
+    d0, d1 = DEGRADED_IPF_DAYS
+    affected = [
+        (name, i, s["sto"][i].date())
+        for name, s in series.items()
+        for i in range(len(s["sto"]))
+        if name[:3] in ACTIVE_SAR_UNITS
+        and s["sto"][i].date() > d0
+        and s["sto"][i].date() - span <= d1
+    ]
+    if not affected:
+        return {}
+    path = os.path.join(web_dir, WITHOUT_IPF_CSV)
+    cache = _read_cache(path)
+    todo = [
+        (name, end)
+        for name, _i, end in affected
+        if (name, str(end)) not in cache
+        or (today - end).days <= RECOMPUTE_DAYS
+    ]
+    if todo:
+        ends = [end for _name, end in todo]
+        records = load_records(
+            l2f_dir, min(ends) - span, max(ends), None, workers
+        )
+        if not records:
+            return {}
+        kept = [r for r in records if r["ipf"] != DEGRADED_IPF]
+        by_name = {name: _of(kept, name) for name in {n for n, _e in todo}}
+        for name, end in todo:
+            cache[name, str(end)] = compute_kpi(by_name[name], end)
+    out: dict[str, dict[str, list[Any]]] = {}
+    lines = []
+    for name, i, end in affected:
+        new = cache[name, str(end)]
+        if name not in out:
+            out[name] = {k: list(v) for k, v in series[name].items()}
+        for key, value in new.items():
+            out[name][key][i] = value
+        # not recomputed, and not displayed
+        out[name]["std"][i] = float("nan")
+        lines.append([name, end, *(new[k] for k in _KPI_KEYS)])
+    with open(path, "w", newline="", encoding="utf-8") as fid:
+        writer = csv.writer(fid)
+        writer.writerow(["series", "end", *_KPI_KEYS])
+        writer.writerows(lines)
+    return out
+
+
 def kpi_without_flagged(
     records: list[dict[str, Any]], end: datetime.date
 ) -> tuple[float, float]:
@@ -297,15 +425,8 @@ def kpi_without_flagged(
     Same definition as ``kpihs``; the flagged records are removed from
     both the analysed period and the envelope period.
     """
-    start = end - datetime.timedelta(days=KPI_DAYS)
-    prior = start - datetime.timedelta(days=ENVELOPE_DAYS)
-    kept = [r for r in records if "bias" not in r["flags"] and r["n"]]
-    ref = [r["diff"] for r in kept if prior <= r["day"] < start]
-    cur = [r["diff"] for r in kept if start <= r["day"] < end]
-    if not ref or not cur:
-        return float("nan"), float("nan")
-    env = float(np.percentile(np.abs(np.concatenate(ref)), ENVELOP))
-    return 100.0 * float((np.abs(np.concatenate(cur)) < env).mean()), env
+    out = compute_kpi([r for r in records if "bias" not in r["flags"]], end)
+    return out["kpi"], out["env"]
 
 
 def find_events(
