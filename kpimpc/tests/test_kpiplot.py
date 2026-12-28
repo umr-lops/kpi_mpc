@@ -309,3 +309,21 @@ def test_entrypoint_no_data(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit):
         kpiplot.entrypoint()
+
+
+def test_make_web_page_ipf_toggle(tmp_path):
+    d = make_input_dir_mixed(tmp_path)
+    series, n_corrupt = read_kpi_outputs(d)
+    html_ff = str(tmp_path / "index.html")
+    make_web_page(series, d, n_corrupt, html_ff)
+    assert 'data-ipf="without"' not in open(html_ff, encoding="utf-8").read()
+    without = {"S1C_wv1": {**series["S1C_wv1"], "kpi": [91.25, 91.5]}}
+    trend = _fake_trend(series)
+    make_web_page(
+        series, d, n_corrupt, html_ff, trend=trend, without_ipf=without
+    )
+    content = open(html_ff, encoding="utf-8").read()
+    assert 'data-ipf="without"' in content
+    # S1A traces (0: points, 1: trend) are left alone
+    assert '"kpi": {"idx": [2, 3]' in content
+    assert "[91.25, 91.5]" in content

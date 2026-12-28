@@ -83,6 +83,12 @@ The data diagnostic reads the daily WV L2F files (``--diag-l2f-dir``,
   azimuth cut-off, number of observations), also written to
   ``kpi1d_daily_diagnostic.csv``.
 
+A button shows the long-term KPI **with or without the IPF 004.11 data**
+(October 2026, degraded swell).  "With" is the default and matches the
+``kpihs`` outputs, which are not modified.  The values without these data are
+in ``kpi1d_without_ipf_004.11.csv``, which also serves as a cache: only the
+KPIs of the last 25 days are computed again.
+
 .. argparse::
    :module: kpimpc.kpiplot
    :func: get_parser
