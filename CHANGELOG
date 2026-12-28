@@ -2,6 +2,12 @@
   - add filter on NRCS, WW3 Hs and ECMWF wind speed for kpi-1d
 # 16 dec 2022
   - add bash scripts to push data to ECE for KPI computation
+# 28 dec 2026
+  - kpiplot: diagnostic of the L2F data over the last 60 days on the web page
+    (kpimpc/kpidiag.py): status, KPI without the flagged days, events, daily
+    curves and CSV (--diag-days, --diag-l2f-dir, --workers)
+  - kpiplot: the trend is a 31-day rolling median instead of a degree-5
+    polynomial, which overshot the data; --trend-degree removed
 # 16 dec 2026
   - kpiplot (kpimpc/kpiplot.py): the web page now shows one interactive
     Plotly figure per panel (self-contained, zoom + hover of every point

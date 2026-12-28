@@ -9,7 +9,6 @@ import pytest
 from kpimpc.kpiplot import (
     DEFAULT_VISIBLE_SERIES,
     FIGURE_NAME,
-    TREND_DEGREE,
     TREND_WINDOW_DAYS,
     WEB_PAGE_NAME,
     make_figure,
@@ -136,12 +135,10 @@ def test_make_web_page_with_trend(tmp_path):
         html_ff,
         "other.png",
         _fake_trend(series),
-        4,
-        180,
+        45,
     )
     content = open(html_ff, encoding="utf-8").read()
-    assert "degree-4 polynomial" in content
-    assert "180-day backward window" in content
+    assert "45-day centred window" in content
 
 
 def make_input_dir_mixed(tmp_path):
@@ -236,80 +233,35 @@ def test_make_web_page_default_visibility_fallback(tmp_path):
     assert "By default only" not in content
 
 
-def test_rolling_trend_regresses(tmp_path):
-    # a straight line must be recovered by the rolling fit
-    sta = [
-        datetime.datetime(2024, 1, 1) + datetime.timedelta(days=15 * i)
-        for i in range(20)
-    ]
-    values = [90.0 + 0.1 * i for i in range(20)]
-    td, tv = rolling_trend(sta, values, degree=5, window_days=365)
-    assert len(td) == len(tv) > 0
-    assert td[0] <= td[-1]
-    # the trend tracks the series at both ends
-    assert abs(tv[0] - values[0]) < 0.2
-    assert abs(tv[-1] - values[-1]) < 0.2
+def _days(n, step=1):
+    d0 = datetime.datetime(2026, 1, 1)
+    return [d0 + datetime.timedelta(days=step * i) for i in range(n)]
 
 
-def test_rolling_trend_skips_short_windows():
-    sta = [
-        datetime.datetime(2024, 1, 1),
-        datetime.datetime(2024, 2, 1),
-        datetime.datetime(2025, 6, 1),
-    ]
-    values = [90.0, 91.0, 92.0]
-    # 90-day window: only the middle point has 2+ values in its window
-    td, tv = rolling_trend(sta, values, degree=5, window_days=90)
-    assert len(td) == len(tv) > 0
-    assert td[-1] == sta[1]
+def test_rolling_trend_stays_inside_the_data():
+    # a 20-day dip, as in November 2026: the former degree-5 polynomial
+    # went up to 100 % after it
+    values = [95.5] * 30 + [88.0] * 20 + [97.0] * 25
+    td, tv = rolling_trend(_days(75), values)
+    assert td == _days(75)
+    assert min(values) <= min(tv) and max(tv) <= max(values)
+    assert tv[0] == 95.5
+    assert tv[40] == 88.0
+    assert tv[-1] == 97.0
+
+
+def test_rolling_trend_ignores_isolated_outlier_and_nan():
+    values = [95.0] * 40
+    values[20] = 60.0
+    values[30] = float("nan")
+    td, tv = rolling_trend(_days(40), values)
+    assert len(td) == 39
+    assert set(tv) == {95.0}
 
 
 def test_rolling_trend_degenerate_cases():
-    sta = [datetime.datetime(2024, 1, 1), datetime.datetime(2024, 2, 1)]
-    # a single finite value: no trend at all
-    td, tv = rolling_trend(
-        sta, [90.0, float("nan")], degree=5, window_days=365
-    )
-    assert td == []
-    assert tv == []
-    # one value: no trend
-    td, tv = rolling_trend(sta[:1], [90.0], degree=5, window_days=365)
-    assert td == []
-    assert tv == []
-
-
-def test_rolling_trend_reduces_degree_when_few_points():
-    sta = [
-        datetime.datetime(2024, 1, 1),
-        datetime.datetime(2024, 1, 15),
-        datetime.datetime(2024, 2, 1),
-    ]
-    values = [90.0, 91.0, 90.5]
-    # 3 points < degree 5: the degree must be reduced, not crash
-    td, tv = rolling_trend(sta, values, degree=5, window_days=365)
-    assert len(td) == len(tv) > 0
-
-
-def test_rolling_trend_unique_dates_mixed_spacing():
-    # mixed 15-day and daily spacing (the S1C/S1D production case): each
-    # calendar day must carry a single trend value (no overlapping
-    # segments, i.e. no sawtooth zig-zag on the bold trend line)
-    sta = [
-        datetime.datetime(2026, 1, 1) + datetime.timedelta(days=15 * i)
-        for i in range(10)
-    ]
-    last15 = sta[-1]
-    sta += [last15 + datetime.timedelta(days=i) for i in range(1, 40)]
-    values = [90.0 + 0.05 * i for i in range(len(sta))]
-    td, tv = rolling_trend(sta, values, degree=5, window_days=365)
-    assert len(td) == len(tv) > 0
-    # strictly increasing dates: one value per calendar day
-    assert all(b > a for a, b in zip(td, td[1:]))
-    # the trend stays inside the data extent
-    assert td[0] >= sta[0]
-    assert td[-1] <= sta[-1]
-    # it ends at the last point
-    assert td[-1] == sta[-1]
+    assert rolling_trend(_days(2), [90.0, float("nan")]) == ([], [])
+    assert rolling_trend(_days(1), [90.0]) == ([], [])
 
 
 def _entrypoint_args(d, web):
@@ -320,9 +272,11 @@ def _entrypoint_args(d, web):
             "input_dir": d,
             "web_dir": web,
             "figure_name": FIGURE_NAME,
-            "trend_degree": TREND_DEGREE,
             "trend_window_days": TREND_WINDOW_DAYS,
             "default_series": ",".join(DEFAULT_VISIBLE_SERIES),
+            "diag_days": 60,
+            "diag_l2f_dir": os.path.join(d, "no_l2f"),
+            "workers": 1,
             "verbose": False,
         },
     )()

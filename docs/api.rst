@@ -32,3 +32,10 @@ KPI-1d monitoring figure
       get_parser, entrypoint
 
 .. autodata:: kpimpc.kpiplot.DEFAULT_VISIBLE_SERIES
+
+KPI-1d data diagnostic
+----------------------
+
+.. automodule:: kpimpc.kpidiag
+   :members: load_records, read_l2f_day, flag_records, daily_table,
+      find_events, kpi_without_flagged, diagnostic_section
