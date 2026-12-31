@@ -67,6 +67,62 @@ def preprocess_L2F(ds, variables=None, add_ecmwf_wind=True):
     return ds
 
 
+def ipf_rank(path):
+    """Sort key of a daily L2F file by IPF version, from its file name.
+
+    ``..._daily_IPF_004.03.nc`` gives ``4.03``; -1 when the version is not a
+    number (e.g. ``unknown``), so that such a file never has priority.
+
+    :param path: str
+    :return: float
+    """
+    name = os.path.basename(path)
+    version = name.rsplit("IPF_", 1)[-1].removesuffix(".nc").strip("_")
+    try:
+        return float(version)
+    except ValueError:
+        return -1.0
+
+
+def select_L2F_files(paths, start, stop):
+    """Daily L2F files between *start* and *stop* (inclusive).
+
+    A day has one file per IPF version: all of them are kept, the most recent
+    version first.
+
+    :param paths: list of str
+    :param start: datetime.datetime
+    :param stop: datetime.datetime
+    :return: list of str sorted by day, then by decreasing IPF version
+    """
+    dated = []
+    for path in paths:
+        day = datetime.datetime.strptime(
+            os.path.basename(path).split("_")[5], "%Y%m%d"
+        )
+        if start <= day <= stop:
+            dated.append((day, -ipf_rank(path), path))
+    return [path for _, _, path in sorted(dated)]
+
+
+def sort_and_drop_duplicates(ds):
+    """Sort by time and keep each acquisition once.
+
+    The files of two IPF versions of the same day are interleaved in time, and
+    an acquisition processed with both versions is in both files. The first
+    occurrence along ``fdatedt`` is kept: the most recent IPF version when the
+    files come from :func:`select_L2F_files`.
+
+    :param ds: xarray.Dataset
+    :return: xarray.Dataset
+    """
+    _, first = np.unique(ds["fdatedt"].values, return_index=True)
+    nb_duplicates = ds.sizes["fdatedt"] - len(first)
+    if nb_duplicates:
+        logging.info("nb acquisitions in several files: %s", nb_duplicates)
+    return ds.isel(fdatedt=first)
+
+
 def read_L2F_with_xarray(
     start,
     stop,
@@ -113,19 +169,11 @@ def read_L2F_with_xarray(
         else:
             pat = os.path.join(datadir, "*", "*", sensor + "*nc")
         logging.info("pattern to search for L2F =%s", pat)
-        listnc0 = sorted(glob.glob(pat))[::-1]
-        listnc = []
-        dates = []
-        for ff in listnc0:
-            datdt = datetime.datetime.strptime(
-                os.path.basename(ff).split("_")[5], "%Y%m%d"
-            )
-            if datdt >= start and datdt <= stop and datdt not in dates:
-                listnc.append(ff)
-                dates.append(datdt)
-            if developer_mode and len(listnc) >= 3:
-                logging.info("developer_mode ON break after 3 files")
-                break
+        listnc0 = glob.glob(pat)
+        listnc = select_L2F_files(listnc0, start, stop)
+        if developer_mode:
+            logging.info("developer_mode ON: last 3 files only")
+            listnc = listnc[-3:]
         logging.info("nb files found without date filter = %s", len(listnc0))
         logging.info("nb files found with date filter = %s", len(listnc))
         for kk in listnc:
@@ -139,9 +187,10 @@ def read_L2F_with_xarray(
                     ds, variables, add_ecmwf_wind
                 ),
                 engine="h5netcdf",
-                combine="by_coords",
-            )  # , concat_dim='fdatedt')
-            ds_dict_sat[sensor] = tmpds
+                combine="nested",
+                concat_dim="fdatedt",
+            )
+            ds_dict_sat[sensor] = sort_and_drop_duplicates(tmpds)
             logging.info(
                 "elapsed time to read L2F %s files : %1.1f seconds",
                 len(listnc),

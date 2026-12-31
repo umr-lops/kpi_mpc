@@ -2,6 +2,10 @@
   - add filter on NRCS, WW3 Hs and ECMWF wind speed for kpi-1d
 # 16 dec 2022
   - add bash scripts to push data to ECE for KPI computation
+# 31 dec 2026
+  - kpihs: read all the L2F files of a day (one per IPF version) instead of the
+    last one only; an acquisition present in several files is used once, in its
+    most recent IPF version. The KPI-1d of the periods containing such days change
 # 28 dec 2026
   - kpiplot: button to display the long-term KPI with or without the data in
     IPF 004.11 (degraded swell, ESA disclaimers 422 / 423), values in
