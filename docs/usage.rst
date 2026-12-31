@@ -36,6 +36,10 @@ Reads the WV L2F daily files (:data:`kpimpc.config.DIR_L2F_WV_DAILY`) of the
 analysed month and of the 3 months before. Output version directory:
 ``v8percentile95``.
 
+A day can have several L2F files, one per IPF version: all of them are read,
+and an acquisition processed with several versions is used once, in the most
+recent one.
+
 .. argparse::
    :module: kpimpc.kpi_WV_hs.compute_kpi_1d_v8
    :func: get_parser
